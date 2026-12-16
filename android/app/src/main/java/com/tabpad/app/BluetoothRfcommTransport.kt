@@ -33,6 +33,7 @@ class BluetoothRfcommTransport(
         private const val MAX_PACKET_SIZE = 4 + 10 * 8
         private const val EVENT_RING_CAPACITY = 32
         private const val PING_INTERVAL_MS = 160L
+        private const val MOVE_MIN_INTERVAL_MS = 12L
         private const val MAGIC: Byte = 0x54
         private const val RGB_SYNC_MAGIC: Int = 0x55
         private const val VERSION: Byte = 1
@@ -365,26 +366,37 @@ class BluetoothRfcommTransport(
                     }
 
                     var lastPingMs = SystemClock.uptimeMillis()
+                    var lastMoveTxMs = 0L
 
                     while (running && socket.isConnected && !forceReconnect) {
                         var nBytes = 0
+                        var sentMove = false
                         synchronized(lock) {
-                            if (running && !forceReconnect && socket.isConnected && ringCount == 0 && !hasPendingMove) {
+                            while (running && !forceReconnect && socket.isConnected) {
                                 val now = SystemClock.uptimeMillis()
-                                val waitMs = (PING_INTERVAL_MS - (now - lastPingMs)).coerceIn(50L, PING_INTERVAL_MS)
-                                lock.wait(waitMs)
-                            }
-                            if (running && !forceReconnect && socket.isConnected) {
                                 if (ringCount > 0) {
                                     nBytes = ringLen[ringHead]
                                     System.arraycopy(ringBuf[ringHead], 0, txBuf, 0, nBytes)
                                     ringHead = (ringHead + 1) % EVENT_RING_CAPACITY
                                     ringCount--
-                                } else if (hasPendingMove) {
-                                    nBytes = moveLen
-                                    System.arraycopy(moveBuf, 0, txBuf, 0, nBytes)
-                                    hasPendingMove = false
+                                    break
                                 }
+                                if (hasPendingMove) {
+                                    val sinceMove = now - lastMoveTxMs
+                                    if (sinceMove >= MOVE_MIN_INTERVAL_MS) {
+                                        nBytes = moveLen
+                                        System.arraycopy(moveBuf, 0, txBuf, 0, nBytes)
+                                        hasPendingMove = false
+                                        sentMove = true
+                                        break
+                                    } else {
+                                        lock.wait((MOVE_MIN_INTERVAL_MS - sinceMove).coerceAtLeast(1L))
+                                        continue
+                                    }
+                                }
+                                val pingWait = (PING_INTERVAL_MS - (now - lastPingMs)).coerceIn(20L, PING_INTERVAL_MS)
+                                lock.wait(pingWait)
+                                break
                             }
                         }
                         if (!running || forceReconnect || !socket.isConnected) break
@@ -392,6 +404,7 @@ class BluetoothRfcommTransport(
                         if (nBytes > 0) {
                             out.write(txBuf, 0, nBytes)
                             out.flush()
+                            if (sentMove) lastMoveTxMs = SystemClock.uptimeMillis()
                         }
 
                         val now = SystemClock.uptimeMillis()

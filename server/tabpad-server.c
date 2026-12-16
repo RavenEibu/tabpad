@@ -19,6 +19,51 @@
 #include <sys/time.h>
 #include <systemd/sd-bus.h>
 #include <unistd.h>
+#include <time.h>
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);
+}
+
+typedef struct {
+    uint64_t last_us;
+    uint32_t count;
+    uint32_t bursts;
+    uint32_t stalls;
+    double sum_ms;
+    double min_ms;
+    double max_ms;
+} FrameStats;
+
+static void stats_record_frame(FrameStats *fs, const char *src, uint8_t fingers) {
+    uint64_t t = now_us();
+    if (fingers == 0) {
+        fs->last_us = 0;
+        return;
+    }
+    if (fs->last_us != 0) {
+        double dt = (double)(t - fs->last_us) / 1000.0;
+        if (dt < 500.0) { /* ignore pauses between gestures */
+            if (fs->count == 0 || dt < fs->min_ms) fs->min_ms = dt;
+            if (dt > fs->max_ms) fs->max_ms = dt;
+            fs->sum_ms += dt;
+            if (dt < 2.0) fs->bursts++;
+            if (dt > 25.0) fs->stalls++;
+            fs->count++;
+            if (fs->count >= 120) {
+                printf("[tabpad-stats] %s: n=%u avg=%.2fms min=%.2fms max=%.2fms bursts(<2ms)=%u stalls(>25ms)=%u\n",
+                       src, fs->count, fs->sum_ms / fs->count, fs->min_ms, fs->max_ms, fs->bursts, fs->stalls);
+                fflush(stdout);
+                fs->count = 0; fs->bursts = 0; fs->stalls = 0;
+                fs->sum_ms = 0; fs->min_ms = 0; fs->max_ms = 0;
+            }
+        }
+    }
+    fs->last_us = t;
+}
+
 
 #define MAX_SLOTS 10
 #define MAX_X 4095
@@ -658,6 +703,7 @@ static void *client_session_thread(void *arg) {
     fflush(stdout);
 
     TouchState st;
+    FrameStats fs = {0};
     for (int i = 0; i < MAX_SLOTS; i++) {
         st.slot_id[i] = -1;
         st.last_x[i] = -1;
@@ -704,6 +750,20 @@ static void *client_session_thread(void *arg) {
                 if (read_exact(cfd, &dummy, sizeof(dummy)) <= 0) goto disconnect;
             }
         }
+        /* Anti-burst coalescing: if more same-finger-count MOVE frames are already queued in the kernel
+           socket buffer (0.00ms burst), drain to the freshest coordinates so libinput never sees dt=0 spikes */
+        if (read_count > 0 && read_count == (uint8_t)st.prev_active && flags == 0) {
+            uint8_t peek_hdr[4];
+            for (int drain = 0; drain < 16; drain++) {
+                ssize_t pn = recv(cfd, peek_hdr, 4, MSG_PEEK | MSG_DONTWAIT);
+                if (pn < 4) break;
+                if (peek_hdr[0] != PROTO_MAGIC || peek_hdr[1] != PROTO_VERSION) break;
+                if (peek_hdr[2] != read_count || peek_hdr[3] != 0) break;
+                if (read_exact(cfd, hdr, 4) <= 0) goto disconnect;
+                if (read_exact(cfd, ptrs, read_count * sizeof(WirePointer)) <= 0) goto disconnect;
+            }
+        }
+        stats_record_frame(&fs, label, read_count);
         apply_frame(global_ufd, &st, ptrs, read_count, flags);
         if (is_tcp) setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
     }
@@ -873,6 +933,7 @@ static void *udp_server_thread(void *arg) {
     fflush(stdout);
 
     TouchState st;
+    FrameStats fs = {0};
     for (int i = 0; i < MAX_SLOTS; i++) {
         st.slot_id[i] = -1;
         st.last_x[i] = -1;
@@ -959,6 +1020,19 @@ static void *udp_server_thread(void *arg) {
         if (read_count > 0) {
             memcpy(ptrs, buf + 4, (size_t)read_count * sizeof(WirePointer));
         }
+        if (read_count > 0 && read_count == (uint8_t)st.prev_active && flags == 0) {
+            uint8_t pbuf[256];
+            for (int drain = 0; drain < 16; drain++) {
+                ssize_t pn = recvfrom(fd, pbuf, sizeof(pbuf), MSG_PEEK | MSG_DONTWAIT, NULL, NULL);
+                if (pn < 4 || pbuf[0] != PROTO_MAGIC || pbuf[1] != PROTO_VERSION) break;
+                if (pbuf[2] != read_count || pbuf[3] != 0) break;
+                ssize_t dn = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL);
+                if (dn >= (ssize_t)(4 + read_count * sizeof(WirePointer))) {
+                    memcpy(ptrs, buf + 4, (size_t)read_count * sizeof(WirePointer));
+                } else break;
+            }
+        }
+        stats_record_frame(&fs, "Wi-Fi UDP", read_count);
         apply_frame(global_ufd, &st, ptrs, read_count, flags);
     }
 
