@@ -9,10 +9,10 @@
 </p>
 
 <p align="center">
-  <a href="https://raveneibu.github.io/"><img src="https://img.shields.io/badge/SYS--01-Linux_%26_Hardware-4CC9F0?style=flat-square&labelColor=0D1117" alt="SYS-01"></a>
-  <img src="https://img.shields.io/badge/platform-Android_%2B_Linux-2A313C?style=flat-square&labelColor=0D1117" alt="Platform">
-  <img src="https://img.shields.io/badge/stack-Kotlin_%C2%B7_C-2A313C?style=flat-square&labelColor=0D1117" alt="Stack">
-  <img src="https://img.shields.io/github/license/RavenEibu/tabpad?style=flat-square&labelColor=0D1117&color=2A313C" alt="License">
+  <a href="https://raveneibu.github.io/"><img src="https://img.shields.io/badge/SYS--01-Linux_%26_Hardware-FF9830?style=flat-square&labelColor=0A0604" alt="SYS-01"></a>
+  <img src="https://img.shields.io/badge/platform-Android_%2B_Linux-3B2318?style=flat-square&labelColor=0A0604" alt="Platform">
+  <img src="https://img.shields.io/badge/stack-Kotlin_%C2%B7_C-3B2318?style=flat-square&labelColor=0A0604" alt="Stack">
+  <img src="https://img.shields.io/github/license/RavenEibu/tabpad?style=flat-square&labelColor=0A0604&color=3B2318" alt="License">
 </p>
 
 # TabPad
