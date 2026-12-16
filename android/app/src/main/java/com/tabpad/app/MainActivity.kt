@@ -38,7 +38,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: TabPadPrefs
     private lateinit var haptics: HapticEngine
     private lateinit var usbTransport: FrameTransport
-    private lateinit var btTransport: BluetoothHidTransport
+    private lateinit var btTransport: BluetoothRfcommTransport
     private lateinit var activeTransport: TouchpadTransport
     private lateinit var touchpadView: TouchpadView
 
@@ -74,12 +74,22 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        btTransport = BluetoothHidTransport(
+        btTransport = BluetoothRfcommTransport(
             context = this,
             prefs = prefs,
             onConnectionChanged = { connected, _ ->
                 if (prefs.connectionMode == TabPadPrefs.CONN_BLUETOOTH && ::touchpadView.isInitialized) {
                     touchpadView.isConnected = connected
+                    touchpadView.flashHud()
+                }
+            },
+            onOpenRgbSync = { mode, r, g, b ->
+                lastOpenRgbMode = mode
+                if (r != 0 || g != 0 || b != 0) {
+                    lastOpenRgbColor = Color.rgb(r, g, b)
+                }
+                if (::touchpadView.isInitialized) {
+                    touchpadView.updateOpenRgb(mode, r, g, b)
                 }
             }
         )
@@ -258,7 +268,7 @@ class MainActivity : AppCompatActivity() {
         FrameTransport.ORGB_BREATHING -> "OpenRGB conectado · Pulso #${String.format("%06X", 0xFFFFFF and lastOpenRgbColor)}"
         FrameTransport.ORGB_STATIC -> "OpenRGB conectado · Fijo #${String.format("%06X", 0xFFFFFF and lastOpenRgbColor)}"
         FrameTransport.ORGB_OFF -> "OpenRGB conectado · Perfil apagado"
-        else -> "OpenRGB SDK (:6742): disponible en modo USB (iniciá openrgb --server)"
+        else -> "OpenRGB SDK (:6742): no detectado (iniciá openrgb --server)"
     }
 
     private fun showSideSheetMenu() {

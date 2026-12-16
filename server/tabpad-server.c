@@ -17,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <systemd/sd-bus.h>
 #include <unistd.h>
 
 #define MAX_SLOTS 10
@@ -34,6 +35,10 @@
 #define MEDIA_MUTE 3
 #define MAX_BATCH_EVENTS 96
 
+#define TABPAD_BT_UUID "7a01b2c3-4d5e-6f70-8a9b-0c1d2e3f4a5b"
+#define TABPAD_BT_PROFILE_PATH "/com/tabpad/Profile1"
+#define TABPAD_BT_CHANNEL 22
+
 #define OPENRGB_PORT 6742
 #define OPENRGB_PROTO_VER 3
 #define ORGB_PKT_REQ_COUNT 0
@@ -49,9 +54,13 @@
 
 static volatile sig_atomic_t running = 1;
 
+static int global_ufd = -1;
+static int global_mfd = -1;
+
 static pthread_mutex_t tx_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t uinput_mtx = PTHREAD_MUTEX_INITIALIZER;
 static int active_client_fd = -1;
-static uint8_t cur_rgb_state[4] = { RGB_SYNC_UNAVAIL, 0, 0, 0 }; /* mode, r, g, b */
+static uint8_t cur_rgb_state[4] = { RGB_SYNC_UNAVAIL, 0, 0, 0 };
 
 static void handle_sig(int sig) {
     (void)sig;
@@ -192,14 +201,14 @@ static int parse_orgb_controller(const uint8_t *data, size_t len, uint32_t proto
     uint16_t num_modes = 0;
     uint32_t active_mode = 0;
 
-    if (!cur_u32(&c, &tmp32)) return 0; /* total_size */
-    if (!cur_u32(&c, &tmp32)) return 0; /* device_type */
-    if (!cur_str(&c, NULL, 0)) return 0; /* name */
-    if (proto >= 1 && !cur_str(&c, NULL, 0)) return 0; /* vendor */
-    if (!cur_str(&c, NULL, 0)) return 0; /* description */
-    if (!cur_str(&c, NULL, 0)) return 0; /* version */
-    if (!cur_str(&c, NULL, 0)) return 0; /* serial */
-    if (!cur_str(&c, NULL, 0)) return 0; /* location */
+    if (!cur_u32(&c, &tmp32)) return 0;
+    if (!cur_u32(&c, &tmp32)) return 0;
+    if (!cur_str(&c, NULL, 0)) return 0;
+    if (proto >= 1 && !cur_str(&c, NULL, 0)) return 0;
+    if (!cur_str(&c, NULL, 0)) return 0;
+    if (!cur_str(&c, NULL, 0)) return 0;
+    if (!cur_str(&c, NULL, 0)) return 0;
+    if (!cur_str(&c, NULL, 0)) return 0;
     if (!cur_u16(&c, &num_modes)) return 0;
     if (!cur_u32(&c, &active_mode)) return 0;
 
@@ -210,49 +219,43 @@ static int parse_orgb_controller(const uint8_t *data, size_t len, uint32_t proto
     for (uint16_t m = 0; m < num_modes; m++) {
         char mname[64] = {0};
         if (!cur_str(&c, mname, sizeof(mname))) return 0;
-        if (!cur_u32(&c, &tmp32)) return 0; /* value */
-        if (!cur_u32(&c, &tmp32)) return 0; /* flags */
-        if (!cur_u32(&c, &tmp32)) return 0; /* speed_min */
-        if (!cur_u32(&c, &tmp32)) return 0; /* speed_max */
+        if (!cur_u32(&c, &tmp32)) return 0;
+        if (!cur_u32(&c, &tmp32)) return 0;
+        if (!cur_u32(&c, &tmp32)) return 0;
+        if (!cur_u32(&c, &tmp32)) return 0;
         if (proto >= 3) {
-            if (!cur_u32(&c, &tmp32)) return 0; /* brightness_min */
-            if (!cur_u32(&c, &tmp32)) return 0; /* brightness_max */
+            if (!cur_u32(&c, &tmp32)) return 0;
+            if (!cur_u32(&c, &tmp32)) return 0;
         }
-        if (!cur_u32(&c, &tmp32)) return 0; /* colors_min */
-        if (!cur_u32(&c, &tmp32)) return 0; /* colors_max */
-        if (!cur_u32(&c, &tmp32)) return 0; /* speed */
+        if (!cur_u32(&c, &tmp32)) return 0;
+        if (!cur_u32(&c, &tmp32)) return 0;
+        if (!cur_u32(&c, &tmp32)) return 0;
         if (proto >= 3) {
-            if (!cur_u32(&c, &tmp32)) return 0; /* brightness */
+            if (!cur_u32(&c, &tmp32)) return 0;
         }
-        if (!cur_u32(&c, &tmp32)) return 0; /* direction */
-        if (!cur_u32(&c, &tmp32)) return 0; /* color_mode */
+        if (!cur_u32(&c, &tmp32)) return 0;
+        if (!cur_u32(&c, &tmp32)) return 0;
         uint16_t ncols = 0;
         if (!cur_u16(&c, &ncols)) return 0;
         for (uint16_t k = 0; k < ncols; k++) {
             uint32_t col = 0;
             if (!cur_u32(&c, &col)) return 0;
             if (m == active_mode && !got_mode_color) {
-                uint8_t r = col & 0xFF;
-                uint8_t g = (col >> 8) & 0xFF;
-                uint8_t b = (col >> 16) & 0xFF;
+                uint8_t r = col & 0xFF, g = (col >> 8) & 0xFF, b = (col >> 16) & 0xFF;
                 if (r || g || b) {
                     mode_r = r; mode_g = g; mode_b = b;
                     got_mode_color = 1;
                 }
             }
         }
-        if (m == active_mode) {
-            snprintf(active_name, sizeof(active_name), "%s", mname);
-        }
+        if (m == active_mode) snprintf(active_name, sizeof(active_name), "%s", mname);
     }
 
-    /* Skip zones */
     uint16_t num_zones = 0;
     if (cur_u16(&c, &num_zones)) {
         int ok = 1;
         for (uint16_t z = 0; z < num_zones && ok; z++) {
-            if (!cur_str(&c, NULL, 0)) { ok = 0; break; }
-            if (!cur_skip(&c, 16)) { ok = 0; break; } /* type, min, max, count */
+            if (!cur_str(&c, NULL, 0) || !cur_skip(&c, 16)) { ok = 0; break; }
             uint16_t mat_len = 0;
             if (!cur_u16(&c, &mat_len) || !cur_skip(&c, mat_len)) { ok = 0; break; }
             if (proto >= 4) {
@@ -274,37 +277,23 @@ static int parse_orgb_controller(const uint8_t *data, size_t len, uint32_t proto
             for (uint16_t l = 0; l < num_colors; l++) {
                 uint32_t col = 0;
                 if (!cur_u32(&c, &col)) break;
-                uint8_t r = col & 0xFF;
-                uint8_t g = (col >> 8) & 0xFF;
-                uint8_t b = (col >> 16) & 0xFF;
-                if (r || g || b) {
-                    mode_r = r; mode_g = g; mode_b = b;
-                    got_mode_color = 1;
-                    break;
-                }
+                uint8_t r = col & 0xFF, g = (col >> 8) & 0xFF, b = (col >> 16) & 0xFF;
+                if (r || g || b) { mode_r = r; mode_g = g; mode_b = b; got_mode_color = 1; break; }
             }
         }
     }
 
     uint8_t mode = RGB_SYNC_STATIC;
-    if (contains_icase(active_name, "rainbow") ||
-        contains_icase(active_name, "spectrum") ||
-        contains_icase(active_name, "wave") ||
-        contains_icase(active_name, "cycle")) {
+    if (contains_icase(active_name, "rainbow") || contains_icase(active_name, "spectrum") ||
+        contains_icase(active_name, "wave") || contains_icase(active_name, "cycle")) {
         mode = RGB_SYNC_RAINBOW;
-    } else if (contains_icase(active_name, "breath") ||
-               contains_icase(active_name, "pulse")) {
+    } else if (contains_icase(active_name, "breath") || contains_icase(active_name, "pulse")) {
         mode = RGB_SYNC_BREATHING;
-    } else if (contains_icase(active_name, "off")) {
-        mode = RGB_SYNC_OFF;
-    } else if (!got_mode_color) {
+    } else if (contains_icase(active_name, "off") || !got_mode_color) {
         mode = RGB_SYNC_OFF;
     }
 
-    *out_mode = mode;
-    *out_r = mode_r;
-    *out_g = mode_g;
-    *out_b = mode_b;
+    *out_mode = mode; *out_r = mode_r; *out_g = mode_g; *out_b = mode_b;
     return 1;
 }
 
@@ -312,10 +301,7 @@ static void *openrgb_sync_thread(void *arg) {
     (void)arg;
     while (running) {
         int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            sleep(3);
-            continue;
-        }
+        if (fd < 0) { sleep(3); continue; }
         struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -333,8 +319,7 @@ static void *openrgb_sync_thread(void *arg) {
             continue;
         }
 
-        uint32_t req_ver = OPENRGB_PROTO_VER;
-        uint32_t proto = 3;
+        uint32_t req_ver = OPENRGB_PROTO_VER, proto = 3;
         if (orgb_send(fd, 0, ORGB_PKT_REQ_PROTO_VER, &req_ver, 4)) {
             uint8_t *resp = NULL; uint32_t rlen = 0;
             if (orgb_recv(fd, &resp, &rlen) && rlen >= 4) {
@@ -352,42 +337,28 @@ static void *openrgb_sync_thread(void *arg) {
         while (running) {
             if (!orgb_send(fd, 0, ORGB_PKT_REQ_COUNT, NULL, 0)) break;
             uint8_t *cnt_buf = NULL; uint32_t cnt_len = 0;
-            if (!orgb_recv(fd, &cnt_buf, &cnt_len) || cnt_len < 4) {
-                free(cnt_buf);
-                break;
-            }
+            if (!orgb_recv(fd, &cnt_buf, &cnt_len) || cnt_len < 4) { free(cnt_buf); break; }
             uint32_t count = (uint32_t)cnt_buf[0] | ((uint32_t)cnt_buf[1] << 8) |
                              ((uint32_t)cnt_buf[2] << 16) | ((uint32_t)cnt_buf[3] << 24);
             free(cnt_buf);
 
-            uint8_t best_mode = RGB_SYNC_OFF;
-            uint8_t best_r = 0, best_g = 0, best_b = 0;
+            uint8_t best_mode = RGB_SYNC_OFF, best_r = 0, best_g = 0, best_b = 0;
             int found = 0;
             for (uint32_t i = 0; i < count && i < 16; i++) {
-                if (!orgb_send(fd, i, ORGB_PKT_REQ_DATA, &proto, 4)) {
-                    found = -1;
-                    break;
-                }
+                if (!orgb_send(fd, i, ORGB_PKT_REQ_DATA, &proto, 4)) { found = -1; break; }
                 uint8_t *dbuf = NULL; uint32_t dlen = 0;
-                if (!orgb_recv(fd, &dbuf, &dlen)) {
-                    free(dbuf);
-                    found = -1;
-                    break;
-                }
+                if (!orgb_recv(fd, &dbuf, &dlen)) { free(dbuf); found = -1; break; }
                 uint8_t m = 0, r = 0, g = 0, b = 0;
                 if (dbuf && parse_orgb_controller(dbuf, dlen, proto, &m, &r, &g, &b)) {
                     if (!found || (best_mode == RGB_SYNC_OFF && m != RGB_SYNC_OFF)) {
-                        best_mode = m; best_r = r; best_g = g; best_b = b;
-                        found = 1;
+                        best_mode = m; best_r = r; best_g = g; best_b = b; found = 1;
                     }
                 }
                 free(dbuf);
             }
             if (found < 0) break;
-            if (found > 0) {
-                broadcast_rgb_state(best_mode, best_r, best_g, best_b, 0);
-            }
-            usleep(1200000); /* poll every 1.2s */
+            if (found > 0) broadcast_rgb_state(best_mode, best_r, best_g, best_b, 0);
+            usleep(1200000);
         }
 
         close(fd);
@@ -435,10 +406,7 @@ static void setup_abs(int fd, uint16_t code, int32_t min_v, int32_t max_v, int32
 
 static int create_touchpad(void) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
-    if (fd < 0) {
-        perror("open /dev/uinput (touchpad)");
-        return -1;
-    }
+    if (fd < 0) { perror("open /dev/uinput (touchpad)"); return -1; }
 
     ioctl(fd, UI_SET_EVBIT, EV_SYN);
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
@@ -470,12 +438,7 @@ static int create_touchpad(void) {
     usetup.id.version = 1;
     snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "TabPad Multitouch Touchpad");
 
-    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0) {
-        perror("UI_DEV_SETUP");
-        close(fd);
-        return -1;
-    }
-    if (ioctl(fd, UI_DEV_CREATE) < 0) {
+    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
         perror("UI_DEV_CREATE");
         close(fd);
         return -1;
@@ -485,10 +448,7 @@ static int create_touchpad(void) {
 
 static int create_media_keys(void) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
-    if (fd < 0) {
-        perror("open /dev/uinput (media)");
-        return -1;
-    }
+    if (fd < 0) { perror("open /dev/uinput (media)"); return -1; }
 
     ioctl(fd, UI_SET_EVBIT, EV_SYN);
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
@@ -504,12 +464,7 @@ static int create_media_keys(void) {
     usetup.id.version = 1;
     snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "TabPad Media Keys");
 
-    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0) {
-        perror("UI_DEV_SETUP media");
-        close(fd);
-        return -1;
-    }
-    if (ioctl(fd, UI_DEV_CREATE) < 0) {
+    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
         perror("UI_DEV_CREATE media");
         close(fd);
         return -1;
@@ -525,12 +480,14 @@ static void emit_media_key(int mfd, uint8_t action) {
     else if (action == MEDIA_MUTE) key = KEY_MUTE;
     else return;
 
+    pthread_mutex_lock(&uinput_mtx);
     EventBatch b = { .n = 0 };
     batch_push(&b, EV_KEY, key, 1);
     batch_push(&b, EV_SYN, SYN_REPORT, 0);
     batch_push(&b, EV_KEY, key, 0);
     batch_push(&b, EV_SYN, SYN_REPORT, 0);
     batch_flush(mfd, &b);
+    pthread_mutex_unlock(&uinput_mtx);
 }
 
 typedef struct {
@@ -548,6 +505,7 @@ typedef struct {
 } TouchState;
 
 static void reset_touch_state(int ufd, TouchState *st) {
+    pthread_mutex_lock(&uinput_mtx);
     EventBatch b = { .n = 0 };
     int any = 0;
     for (int s = 0; s < MAX_SLOTS; s++) {
@@ -573,20 +531,19 @@ static void reset_touch_state(int ufd, TouchState *st) {
     }
     st->prev_active = 0;
     st->prev_btn_left = 0;
+    pthread_mutex_unlock(&uinput_mtx);
 }
 
 static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_t count, uint8_t flags) {
     if (count > MAX_SLOTS) count = MAX_SLOTS;
+    pthread_mutex_lock(&uinput_mtx);
     EventBatch b = { .n = 0 };
 
     for (int s = 0; s < MAX_SLOTS; s++) {
         if (st->slot_id[s] == -1) continue;
         int found = 0;
         for (uint8_t i = 0; i < count; i++) {
-            if (ptrs[i].id == st->slot_id[s]) {
-                found = 1;
-                break;
-            }
+            if (ptrs[i].id == st->slot_id[s]) { found = 1; break; }
         }
         if (!found) {
             batch_push(&b, EV_ABS, ABS_MT_SLOT, s);
@@ -602,31 +559,20 @@ static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_
         int32_t x = ptrs[i].x > MAX_X ? MAX_X : ptrs[i].x;
         int32_t y = ptrs[i].y > MAX_Y ? MAX_Y : ptrs[i].y;
 
-        int slot = -1;
-        int is_new = 0;
+        int slot = -1, is_new = 0;
         for (int s = 0; s < MAX_SLOTS; s++) {
-            if (st->slot_id[s] == pid) {
-                slot = s;
-                break;
-            }
+            if (st->slot_id[s] == pid) { slot = s; break; }
         }
         if (slot == -1) {
             for (int s = 0; s < MAX_SLOTS; s++) {
-                if (st->slot_id[s] == -1) {
-                    slot = s;
-                    st->slot_id[s] = pid;
-                    is_new = 1;
-                    break;
-                }
+                if (st->slot_id[s] == -1) { slot = s; st->slot_id[s] = pid; is_new = 1; break; }
             }
         }
         if (slot == -1) continue;
 
         if (is_new || st->last_x[slot] != x || st->last_y[slot] != y) {
             batch_push(&b, EV_ABS, ABS_MT_SLOT, slot);
-            if (is_new) {
-                batch_push(&b, EV_ABS, ABS_MT_TRACKING_ID, pid & 0xFFFF);
-            }
+            if (is_new) batch_push(&b, EV_ABS, ABS_MT_TRACKING_ID, pid & 0xFFFF);
             if (is_new || st->last_x[slot] != x) {
                 batch_push(&b, EV_ABS, ABS_MT_POSITION_X, x);
                 st->last_x[slot] = x;
@@ -665,6 +611,216 @@ static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_
         batch_flush(ufd, &b);
     }
     st->prev_active = count;
+    pthread_mutex_unlock(&uinput_mtx);
+}
+
+/* ---------- Shared client session handler (used by BOTH TCP USB & Bluetooth RFCOMM) ---------- */
+typedef struct {
+    int fd;
+    int is_tcp;
+    char label[64];
+} ClientArgs;
+
+static void *client_session_thread(void *arg) {
+    ClientArgs *ca = (ClientArgs *)arg;
+    int cfd = ca->fd;
+    int is_tcp = ca->is_tcp;
+    char label[64];
+    snprintf(label, sizeof(label), "%s", ca->label);
+    free(ca);
+
+    int yes = 1;
+    if (is_tcp) {
+        int tos = IPTOS_LOWDELAY;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+        setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
+        setsockopt(cfd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+    }
+
+    pthread_mutex_lock(&tx_mtx);
+    active_client_fd = cfd;
+    pthread_mutex_unlock(&tx_mtx);
+
+    printf("[tabpad] tablet connected (%s)\n", label);
+    fflush(stdout);
+
+    TouchState st;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        st.slot_id[i] = -1;
+        st.last_x[i] = -1;
+        st.last_y[i] = -1;
+    }
+    st.prev_active = 0;
+    st.prev_btn_left = 0;
+
+    uint8_t hdr[4];
+    WirePointer ptrs[MAX_SLOTS];
+    int sent_initial_rgb = 0;
+
+    while (running) {
+        int r = read_exact(cfd, hdr, sizeof(hdr));
+        if (r <= 0) break;
+        if (hdr[0] != PROTO_MAGIC || hdr[1] != PROTO_VERSION) {
+            fprintf(stderr, "[tabpad] bad header (%s): %02x %02x\n", label, hdr[0], hdr[1]);
+            break;
+        }
+        uint8_t count = hdr[2];
+        uint8_t flags = hdr[3];
+        if (count == PROTO_PING_COUNT) {
+            uint8_t pong = PROTO_MAGIC;
+            send_client_bytes(cfd, &pong, 1);
+            if (!sent_initial_rgb) {
+                sent_initial_rgb = 1;
+                broadcast_rgb_state(cur_rgb_state[0], cur_rgb_state[1], cur_rgb_state[2], cur_rgb_state[3], 1);
+            }
+            if (is_tcp) setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
+            continue;
+        }
+        if (count == PROTO_MEDIA_COUNT) {
+            emit_media_key(global_mfd, flags);
+            if (is_tcp) setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
+            continue;
+        }
+        uint8_t read_count = count > MAX_SLOTS ? MAX_SLOTS : count;
+        if (read_count > 0) {
+            if (read_exact(cfd, ptrs, read_count * sizeof(WirePointer)) <= 0) break;
+        }
+        if (count > MAX_SLOTS) {
+            WirePointer dummy;
+            for (uint8_t k = MAX_SLOTS; k < count; k++) {
+                if (read_exact(cfd, &dummy, sizeof(dummy)) <= 0) goto disconnect;
+            }
+        }
+        apply_frame(global_ufd, &st, ptrs, read_count, flags);
+        if (is_tcp) setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
+    }
+
+disconnect:
+    pthread_mutex_lock(&tx_mtx);
+    if (active_client_fd == cfd) active_client_fd = -1;
+    pthread_mutex_unlock(&tx_mtx);
+
+    reset_touch_state(global_ufd, &st);
+    close(cfd);
+    printf("[tabpad] tablet disconnected (%s)\n", label);
+    fflush(stdout);
+    return NULL;
+}
+
+static void spawn_client_session(int fd, int is_tcp, const char *label) {
+    ClientArgs *ca = malloc(sizeof(ClientArgs));
+    if (!ca) { close(fd); return; }
+    ca->fd = fd;
+    ca->is_tcp = is_tcp;
+    snprintf(ca->label, sizeof(ca->label), "%s", label);
+    pthread_t thr;
+    if (pthread_create(&thr, NULL, client_session_thread, ca) == 0) {
+        pthread_detach(thr);
+    } else {
+        free(ca);
+        close(fd);
+    }
+}
+
+/* ---------- BlueZ Profile1 (RFCOMM server via sd-bus) ---------- */
+static int bt_profile_release(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)userdata; (void)ret_error;
+    return sd_bus_reply_method_return(m, "");
+}
+
+static int bt_profile_new_connection(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)userdata; (void)ret_error;
+    const char *device_path = NULL;
+    int fd = -1;
+    int r = sd_bus_message_read(m, "oh", &device_path, &fd);
+    if (r < 0 || fd < 0) {
+        fprintf(stderr, "[tabpad] BT NewConnection read error: %s\n", strerror(-r));
+        return sd_bus_reply_method_return(m, "");
+    }
+    int dup_fd = dup(fd);
+    if (dup_fd >= 0) {
+        /* Make blocking for our read_exact loop */
+        int fl = fcntl(dup_fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(dup_fd, F_SETFL, fl & ~O_NONBLOCK);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "Bluetooth %s", device_path ? device_path : "");
+        spawn_client_session(dup_fd, 0, lbl);
+    }
+    return sd_bus_reply_method_return(m, "");
+}
+
+static int bt_profile_request_disconnection(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)userdata; (void)ret_error;
+    return sd_bus_reply_method_return(m, "");
+}
+
+static const sd_bus_vtable bt_profile_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("Release", "", "", bt_profile_release, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("NewConnection", "oha{sv}", "", bt_profile_new_connection, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("RequestDisconnection", "o", "", bt_profile_request_disconnection, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_VTABLE_END
+};
+
+static void *bt_rfcomm_dbus_thread(void *arg) {
+    (void)arg;
+    sd_bus *bus = NULL;
+    sd_bus_slot *slot = NULL;
+
+    int r = sd_bus_open_system(&bus);
+    if (r < 0) {
+        fprintf(stderr, "[tabpad] sd_bus_open_system failed: %s\n", strerror(-r));
+        return NULL;
+    }
+
+    r = sd_bus_add_object_vtable(bus, &slot, TABPAD_BT_PROFILE_PATH,
+                                 "org.bluez.Profile1", bt_profile_vtable, NULL);
+    if (r < 0) {
+        fprintf(stderr, "[tabpad] sd_bus_add_object_vtable failed: %s\n", strerror(-r));
+        sd_bus_unref(bus);
+        return NULL;
+    }
+
+    sd_bus_message *call = NULL;
+    r = sd_bus_message_new_method_call(bus, &call, "org.bluez", "/org/bluez",
+                                       "org.bluez.ProfileManager1", "RegisterProfile");
+    if (r >= 0) {
+        sd_bus_message_append(call, "os", TABPAD_BT_PROFILE_PATH, TABPAD_BT_UUID);
+        sd_bus_message_open_container(call, 'a', "{sv}");
+        sd_bus_message_append(call, "{sv}", "Name", "s", "TabPad");
+        sd_bus_message_append(call, "{sv}", "Role", "s", "server");
+        sd_bus_message_append(call, "{sv}", "Channel", "q", (uint16_t)TABPAD_BT_CHANNEL);
+        sd_bus_message_append(call, "{sv}", "RequireAuthentication", "b", 0);
+        sd_bus_message_append(call, "{sv}", "RequireAuthorization", "b", 0);
+        sd_bus_message_close_container(call);
+
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        r = sd_bus_call(bus, call, 0, &err, NULL);
+        sd_bus_message_unref(call);
+        if (r < 0) {
+            fprintf(stderr, "[tabpad] BlueZ RegisterProfile failed: %s (%s)\n",
+                    err.name ? err.name : "", err.message ? err.message : strerror(-r));
+            sd_bus_error_free(&err);
+            sd_bus_slot_unref(slot);
+            sd_bus_unref(bus);
+            return NULL;
+        }
+        sd_bus_error_free(&err);
+        printf("[tabpad] Bluetooth RFCOMM Profile1 registered (UUID %s, ch %d)\n",
+               TABPAD_BT_UUID, TABPAD_BT_CHANNEL);
+        fflush(stdout);
+    }
+
+    while (running) {
+        r = sd_bus_process(bus, NULL);
+        if (r < 0) break;
+        if (r > 0) continue;
+        sd_bus_wait(bus, 250000); /* 250ms */
+    }
+
+    sd_bus_slot_unref(slot);
+    sd_bus_unref(bus);
+    return NULL;
 }
 
 static void *adb_watch_thread(void *arg) {
@@ -696,24 +852,26 @@ int main(int argc, char **argv) {
     signal(SIGTERM, handle_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    int ufd = create_touchpad();
-    if (ufd < 0) return 1;
-    int mfd = create_media_keys();
+    global_ufd = create_touchpad();
+    if (global_ufd < 0) return 1;
+    global_mfd = create_media_keys();
     printf("[tabpad] created uinput devices: Touchpad (%dx%d @ %d u/mm) + Media Keys\n",
            MAX_X + 1, MAX_Y + 1, RES_UNITS_PER_MM);
 
-    pthread_t adb_thr, orgb_thr;
+    pthread_t adb_thr, orgb_thr, bt_thr;
     pthread_create(&adb_thr, NULL, adb_watch_thread, &port);
     pthread_detach(adb_thr);
     pthread_create(&orgb_thr, NULL, openrgb_sync_thread, NULL);
     pthread_detach(orgb_thr);
+    pthread_create(&bt_thr, NULL, bt_rfcomm_dbus_thread, NULL);
+    pthread_detach(bt_thr);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
         perror("socket");
-        if (mfd >= 0) { ioctl(mfd, UI_DEV_DESTROY); close(mfd); }
-        ioctl(ufd, UI_DEV_DESTROY);
-        close(ufd);
+        if (global_mfd >= 0) { ioctl(global_mfd, UI_DEV_DESTROY); close(global_mfd); }
+        ioctl(global_ufd, UI_DEV_DESTROY);
+        close(global_ufd);
         return 1;
     }
     int yes = 1;
@@ -725,34 +883,17 @@ int main(int argc, char **argv) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)port);
 
-    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind");
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sfd, 4) < 0) {
+        perror("bind/listen");
         close(sfd);
-        if (mfd >= 0) { ioctl(mfd, UI_DEV_DESTROY); close(mfd); }
-        ioctl(ufd, UI_DEV_DESTROY);
-        close(ufd);
-        return 1;
-    }
-    if (listen(sfd, 4) < 0) {
-        perror("listen");
-        close(sfd);
-        if (mfd >= 0) { ioctl(mfd, UI_DEV_DESTROY); close(mfd); }
-        ioctl(ufd, UI_DEV_DESTROY);
-        close(ufd);
+        if (global_mfd >= 0) { ioctl(global_mfd, UI_DEV_DESTROY); close(global_mfd); }
+        ioctl(global_ufd, UI_DEV_DESTROY);
+        close(global_ufd);
         return 1;
     }
 
-    printf("[tabpad] listening on 127.0.0.1:%d (batched uinput + media + OpenRGB sync)\n", port);
+    printf("[tabpad] listening on TCP 127.0.0.1:%d + Bluetooth RFCOMM\n", port);
     fflush(stdout);
-
-    TouchState st;
-    for (int i = 0; i < MAX_SLOTS; i++) {
-        st.slot_id[i] = -1;
-        st.last_x[i] = -1;
-        st.last_y[i] = -1;
-    }
-    st.prev_active = 0;
-    st.prev_btn_left = 0;
 
     while (running) {
         int cfd = accept(sfd, NULL, NULL);
@@ -761,72 +902,12 @@ int main(int argc, char **argv) {
             perror("accept");
             break;
         }
-        int tos = IPTOS_LOWDELAY;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-        setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
-        setsockopt(cfd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
-
-        pthread_mutex_lock(&tx_mtx);
-        active_client_fd = cfd;
-        pthread_mutex_unlock(&tx_mtx);
-
-        printf("[tabpad] tablet connected\n");
-        fflush(stdout);
-
-        uint8_t hdr[4];
-        WirePointer ptrs[MAX_SLOTS];
-        int sent_initial_rgb = 0;
-        while (running) {
-            int r = read_exact(cfd, hdr, sizeof(hdr));
-            if (r <= 0) break;
-            if (hdr[0] != PROTO_MAGIC || hdr[1] != PROTO_VERSION) {
-                fprintf(stderr, "[tabpad] bad header: %02x %02x\n", hdr[0], hdr[1]);
-                break;
-            }
-            uint8_t count = hdr[2];
-            uint8_t flags = hdr[3];
-            if (count == PROTO_PING_COUNT) {
-                uint8_t pong = PROTO_MAGIC;
-                send_client_bytes(cfd, &pong, 1);
-                if (!sent_initial_rgb) {
-                    sent_initial_rgb = 1;
-                    broadcast_rgb_state(cur_rgb_state[0], cur_rgb_state[1], cur_rgb_state[2], cur_rgb_state[3], 1);
-                }
-                setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
-                continue;
-            }
-            if (count == PROTO_MEDIA_COUNT) {
-                emit_media_key(mfd, flags);
-                setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
-                continue;
-            }
-            uint8_t read_count = count > MAX_SLOTS ? MAX_SLOTS : count;
-            if (read_count > 0) {
-                if (read_exact(cfd, ptrs, read_count * sizeof(WirePointer)) <= 0) break;
-            }
-            if (count > MAX_SLOTS) {
-                WirePointer dummy;
-                for (uint8_t k = MAX_SLOTS; k < count; k++) {
-                    if (read_exact(cfd, &dummy, sizeof(dummy)) <= 0) goto disconnect;
-                }
-            }
-            apply_frame(ufd, &st, ptrs, read_count, flags);
-            setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
-        }
-disconnect:
-        pthread_mutex_lock(&tx_mtx);
-        if (active_client_fd == cfd) active_client_fd = -1;
-        pthread_mutex_unlock(&tx_mtx);
-
-        reset_touch_state(ufd, &st);
-        close(cfd);
-        printf("[tabpad] tablet disconnected\n");
-        fflush(stdout);
+        spawn_client_session(cfd, 1, "USB");
     }
 
     close(sfd);
-    if (mfd >= 0) { ioctl(mfd, UI_DEV_DESTROY); close(mfd); }
-    ioctl(ufd, UI_DEV_DESTROY);
-    close(ufd);
+    if (global_mfd >= 0) { ioctl(global_mfd, UI_DEV_DESTROY); close(global_mfd); }
+    ioctl(global_ufd, UI_DEV_DESTROY);
+    close(global_ufd);
     return 0;
 }
