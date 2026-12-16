@@ -15,7 +15,8 @@ import kotlin.math.roundToInt
 
 class TouchpadView(
     context: Context,
-    private val onFrame: (ByteArray) -> Unit
+    private val onFrame: (ByteArray) -> Unit,
+    private val onMenuClick: () -> Unit
 ) : View(context) {
 
     companion object {
@@ -24,31 +25,20 @@ class TouchpadView(
         private const val MAX_POINTERS = 10
         private const val MAGIC: Byte = 0x54
         private const val VERSION: Byte = 1
+        private const val HUD_TIMEOUT_MS = 2500L
     }
 
     private data class TouchPoint(val x: Float, val y: Float)
 
     private val activePoints = mutableListOf<TouchPoint>()
 
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1E2430")
-        style = Paint.Style.STROKE
-        strokeWidth = 3f
-    }
-
     private val fingerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#3360A5FA")
+        color = Color.parseColor("#2260A5FA")
         style = Paint.Style.FILL
     }
 
-    private val fingerStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#8860A5FA")
-        style = Paint.Style.STROKE
-        strokeWidth = 2.5f
-    }
-
     private val statusBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#CC161A23")
+        color = Color.parseColor("#CC111111")
         style = Paint.Style.FILL
     }
 
@@ -57,29 +47,64 @@ class TouchpadView(
     }
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#CBD5E1")
-        textSize = 30f
+        color = Color.parseColor("#94A3B8")
+        textSize = 28f
         textAlign = Paint.Align.LEFT
     }
 
-    private val borderRect = RectF()
+    private val menuIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#33FFFFFF")
+        style = Paint.Style.FILL
+    }
+
     private val pillRect = RectF()
+    private val menuHitRect = RectF()
+    private var menuTouchDown = false
+    private var hudVisibleUntil = 0L
+
+    private val hideHudRunnable = Runnable { invalidate() }
 
     @Volatile
     var isConnected: Boolean = false
         set(value) {
+            if (field != value) {
+                field = value
+                flashHud()
+            } else {
+                field = value
+            }
+        }
+
+    var showTouchFeedback: Boolean = false
+        set(value) {
             field = value
-            postInvalidate()
+            invalidate()
+        }
+
+    var strictOledMode: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
         }
 
     init {
-        setBackgroundColor(Color.parseColor("#0D0F14"))
+        setBackgroundColor(Color.BLACK)
         isFocusable = true
         isFocusableInTouchMode = true
+        flashHud()
+    }
+
+    fun flashHud() {
+        hudVisibleUntil = System.currentTimeMillis() + HUD_TIMEOUT_MS
+        removeCallbacks(hideHudRunnable)
+        postDelayed(hideHudRunnable, HUD_TIMEOUT_MS + 50)
+        postInvalidate()
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        val btnSize = 110f
+        menuHitRect.set(width - btnSize - 16f, 16f, width - 16f, btnSize + 16f)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             systemGestureExclusionRects = listOf(Rect(0, 0, width, height))
         }
@@ -88,35 +113,65 @@ class TouchpadView(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
-        val pad = 18f
-        borderRect.set(pad, pad, width - pad, height - pad)
-        canvas.drawRoundRect(borderRect, 36f, 36f, borderPaint)
-
-        for (pt in activePoints) {
-            canvas.drawCircle(pt.x, pt.y, 46f, fingerPaint)
-            canvas.drawCircle(pt.x, pt.y, 46f, fingerStrokePaint)
+        if (showTouchFeedback) {
+            for (pt in activePoints) {
+                canvas.drawCircle(pt.x, pt.y, 40f, fingerPaint)
+            }
         }
 
-        // Minimalist status pill at top center
-        val label = if (isConnected) "USB · Conectado" else "Esperando PC..."
-        val textW = textPaint.measureText(label)
-        val pillW = textW + 76f
-        val pillH = 56f
-        val pillLeft = (width - pillW) / 2f
-        val pillTop = 34f
-        pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
-        canvas.drawRoundRect(pillRect, 28f, 28f, statusBgPaint)
+        // Transient status pill (fades away completely to avoid OLED burn-in)
+        if (System.currentTimeMillis() < hudVisibleUntil) {
+            val label = if (isConnected) "USB · Conectado" else "Esperando PC..."
+            val textW = textPaint.measureText(label)
+            val pillW = textW + 72f
+            val pillH = 52f
+            val pillLeft = (width - pillW) / 2f
+            val pillTop = 28f
+            pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+            canvas.drawRoundRect(pillRect, 26f, 26f, statusBgPaint)
 
-        dotPaint.color = if (isConnected) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B")
-        canvas.drawCircle(pillLeft + 28f, pillTop + pillH / 2f, 8f, dotPaint)
+            dotPaint.color = if (isConnected) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B")
+            canvas.drawCircle(pillLeft + 26f, pillTop + pillH / 2f, 7f, dotPaint)
 
-        val fm = textPaint.fontMetrics
-        val textY = pillTop + pillH / 2f - (fm.ascent + fm.descent) / 2f
-        canvas.drawText(label, pillLeft + 48f, textY, textPaint)
+            val fm = textPaint.fontMetrics
+            val textY = pillTop + pillH / 2f - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(label, pillLeft + 44f, textY, textPaint)
+        }
+
+        // Subtle menu dots in top-right corner (hidden in strict OLED mode)
+        if (!strictOledMode) {
+            val cx = menuHitRect.centerX()
+            val cy = menuHitRect.centerY()
+            canvas.drawCircle(cx - 14f, cy, 4.5f, menuIconPaint)
+            canvas.drawCircle(cx, cy, 4.5f, menuIconPaint)
+            canvas.drawCircle(cx + 14f, cy, 4.5f, menuIconPaint)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
+
+        // Single-finger tap inside top-right menu zone opens menu
+        if (action == MotionEvent.ACTION_DOWN && event.pointerCount == 1 &&
+            menuHitRect.contains(event.x, event.y)
+        ) {
+            menuTouchDown = true
+            return true
+        }
+        if (menuTouchDown) {
+            if (action == MotionEvent.ACTION_MOVE && event.pointerCount == 1 &&
+                menuHitRect.contains(event.x, event.y)
+            ) {
+                return true
+            }
+            if (action == MotionEvent.ACTION_UP && menuHitRect.contains(event.x, event.y)) {
+                menuTouchDown = false
+                onMenuClick()
+                return true
+            }
+            menuTouchDown = false
+        }
+
         val upIndex = if (action == MotionEvent.ACTION_POINTER_UP) event.actionIndex else -1
         val isAllUp = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
 
@@ -153,7 +208,7 @@ class TouchpadView(
             buf.putShort(ys[i].toShort())
         }
         onFrame(buf.array())
-        invalidate()
+        if (showTouchFeedback) invalidate()
         return true
     }
 }
