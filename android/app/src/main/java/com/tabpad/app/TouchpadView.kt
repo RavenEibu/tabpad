@@ -215,11 +215,13 @@ class TouchpadView(
     private val bezelRect = RectF()
     private val pillRect = RectF()
     private val menuHitRect = RectF()
+    private val ledHitRect = RectF()
     private val exitTutRect = RectF()
     private val volBarRect = RectF()
     private val tmpRect = RectF()
 
     private var menuTouchDown = false
+    private var ledTouchDown = false
     private var exitTutTouchDown = false
     private var safeInsetTop = 0f
     private var safeInsetRight = 0f
@@ -464,6 +466,8 @@ class TouchpadView(
         val right = width - safeInsetRight - marginPx
         val top = safeInsetTop + marginPx
         menuHitRect.set(right - targetPx, top, right, top + targetPx)
+        val left = safeInsetLeft + marginPx
+        ledHitRect.set(left, top, left + targetPx, top + targetPx)
 
         val exitW = 152f * density
         val exitH = 40f * density
@@ -886,6 +890,26 @@ class TouchpadView(
                 }
                 exitTutTouchDown = false
             }
+        }
+
+        // 1b. Single-finger tap on top-left status LED pops open connection + latency pill
+        if (action == MotionEvent.ACTION_DOWN && event.pointerCount == 1 &&
+            ledHitRect.contains(event.x, event.y)
+        ) {
+            ledTouchDown = true
+            return true
+        }
+        if (ledTouchDown) {
+            if (action == MotionEvent.ACTION_MOVE && event.pointerCount == 1 &&
+                ledHitRect.contains(event.x, event.y)
+            ) return true
+            if (action == MotionEvent.ACTION_UP && ledHitRect.contains(event.x, event.y)) {
+                ledTouchDown = false
+                haptics.onSingleTouch(this)
+                flashHud()
+                return true
+            }
+            ledTouchDown = false
         }
 
         // 2. Top-right menu button
