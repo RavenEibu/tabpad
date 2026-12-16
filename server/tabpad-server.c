@@ -38,6 +38,7 @@ typedef struct {
 } FrameStats;
 
 static void stats_record_frame(FrameStats *fs, const char *src, uint8_t fingers) {
+    if (!stats_enabled) return;
     uint64_t t = now_us();
     if (fingers == 0) {
         fs->last_us = 0;
@@ -101,6 +102,7 @@ static void stats_record_frame(FrameStats *fs, const char *src, uint8_t fingers)
 #define RGB_SYNC_UNAVAIL 0xFF
 
 static volatile sig_atomic_t running = 1;
+static int stats_enabled = 0;
 
 static int global_ufd = -1;
 static int global_mfd = -1;
@@ -1073,6 +1075,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
     signal(SIGPIPE, SIG_IGN);
+    stats_enabled = (getenv("TABPAD_STATS") != NULL);
 
     global_ufd = create_touchpad();
     if (global_ufd < 0) return 1;
