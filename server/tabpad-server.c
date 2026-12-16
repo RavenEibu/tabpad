@@ -29,7 +29,10 @@
 #define PROTO_RGB_SYNC 0x55
 #define PROTO_VERSION 1
 #define PROTO_MEDIA_COUNT 0xFE
+#define PROTO_DISCOVER_COUNT 0xFD
 #define PROTO_PING_COUNT 0xFF
+#define PROTO_DISCOVER_REPLY 0x56
+#define DEFAULT_UDP_PORT 6970
 #define MEDIA_VOL_UP 1
 #define MEDIA_VOL_DOWN 2
 #define MEDIA_MUTE 3
@@ -60,6 +63,9 @@ static int global_mfd = -1;
 static pthread_mutex_t tx_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t uinput_mtx = PTHREAD_MUTEX_INITIALIZER;
 static int active_client_fd = -1;
+static int global_udp_fd = -1;
+static struct sockaddr_in active_udp_peer;
+static int has_udp_peer = 0;
 static uint8_t cur_rgb_state[4] = { RGB_SYNC_UNAVAIL, 0, 0, 0 };
 
 static void handle_sig(int sig) {
@@ -87,10 +93,17 @@ static void broadcast_rgb_state(uint8_t mode, uint8_t r, uint8_t g, uint8_t b, i
     cur_rgb_state[1] = r;
     cur_rgb_state[2] = g;
     cur_rgb_state[3] = b;
-    if (changed && active_client_fd >= 0) {
+    if (changed) {
         uint8_t pkt[6] = { PROTO_RGB_SYNC, PROTO_VERSION, mode, r, g, b };
-        ssize_t unused = send(active_client_fd, pkt, sizeof(pkt), MSG_NOSIGNAL);
-        (void)unused;
+        if (active_client_fd >= 0) {
+            ssize_t unused = send(active_client_fd, pkt, sizeof(pkt), MSG_NOSIGNAL);
+            (void)unused;
+        }
+        if (has_udp_peer && global_udp_fd >= 0) {
+            ssize_t unused = sendto(global_udp_fd, pkt, sizeof(pkt), MSG_NOSIGNAL,
+                                    (struct sockaddr *)&active_udp_peer, sizeof(active_udp_peer));
+            (void)unused;
+        }
     }
     pthread_mutex_unlock(&tx_mtx);
 }
@@ -823,6 +836,141 @@ static void *bt_rfcomm_dbus_thread(void *arg) {
     return NULL;
 }
 
+static void *udp_server_thread(void *arg) {
+    int uport = *(int *)arg;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { perror("udp socket"); return NULL; }
+
+    int yes = 1;
+    int tos = IPTOS_LOWDELAY;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)uport);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("udp bind");
+        close(fd);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&tx_mtx);
+    global_udp_fd = fd;
+    pthread_mutex_unlock(&tx_mtx);
+
+    char host[64] = "linux";
+    gethostname(host, sizeof(host) - 1);
+    host[sizeof(host) - 1] = '\0';
+
+    printf("[tabpad] Wi-Fi UDP listener active on 0.0.0.0:%d (host=%s)\n", uport, host);
+    fflush(stdout);
+
+    TouchState st;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        st.slot_id[i] = -1;
+        st.last_x[i] = -1;
+        st.last_y[i] = -1;
+    }
+    st.prev_active = 0;
+    st.prev_btn_left = 0;
+
+    uint8_t buf[256];
+    struct sockaddr_in peer;
+    socklen_t plen = sizeof(peer);
+    int idle_ticks = 0;
+
+    while (running) {
+        plen = sizeof(peer);
+        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&peer, &plen);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                idle_ticks++;
+                if (idle_ticks >= 3 && st.prev_active > 0) {
+                    reset_touch_state(global_ufd, &st);
+                }
+                if (idle_ticks >= 5) {
+                    pthread_mutex_lock(&tx_mtx);
+                    has_udp_peer = 0;
+                    pthread_mutex_unlock(&tx_mtx);
+                }
+                continue;
+            }
+            continue;
+        }
+        if (n < 4 || buf[0] != PROTO_MAGIC || buf[1] != PROTO_VERSION) continue;
+        idle_ticks = 0;
+
+        uint8_t count = buf[2];
+        uint8_t flags = buf[3];
+
+        if (count == PROTO_DISCOVER_COUNT) {
+            size_t hlen = strlen(host);
+            if (hlen > 60) hlen = 60;
+            uint8_t reply[64];
+            reply[0] = PROTO_DISCOVER_REPLY;
+            reply[1] = PROTO_VERSION;
+            reply[2] = (uint8_t)hlen;
+            memcpy(reply + 3, host, hlen);
+            ssize_t unused = sendto(fd, reply, 3 + hlen, MSG_NOSIGNAL, (struct sockaddr *)&peer, plen);
+            (void)unused;
+            continue;
+        }
+
+        int is_new_peer = 0;
+        pthread_mutex_lock(&tx_mtx);
+        if (!has_udp_peer || active_udp_peer.sin_addr.s_addr != peer.sin_addr.s_addr ||
+            active_udp_peer.sin_port != peer.sin_port) {
+            active_udp_peer = peer;
+            has_udp_peer = 1;
+            is_new_peer = 1;
+        }
+        pthread_mutex_unlock(&tx_mtx);
+
+        if (is_new_peer) {
+            char ipstr[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &peer.sin_addr, ipstr, sizeof(ipstr));
+            printf("[tabpad] tablet connected (Wi-Fi UDP %s:%u)\n", ipstr, ntohs(peer.sin_port));
+            fflush(stdout);
+            broadcast_rgb_state(cur_rgb_state[0], cur_rgb_state[1], cur_rgb_state[2], cur_rgb_state[3], 1);
+        }
+
+        if (count == PROTO_PING_COUNT) {
+            uint8_t pong = PROTO_MAGIC;
+            ssize_t unused = sendto(fd, &pong, 1, MSG_NOSIGNAL, (struct sockaddr *)&peer, plen);
+            (void)unused;
+            continue;
+        }
+
+        if (count == PROTO_MEDIA_COUNT) {
+            emit_media_key(global_mfd, flags);
+            continue;
+        }
+
+        uint8_t read_count = count > MAX_SLOTS ? MAX_SLOTS : count;
+        if ((size_t)n < 4 + (size_t)read_count * sizeof(WirePointer)) continue;
+        WirePointer ptrs[MAX_SLOTS];
+        if (read_count > 0) {
+            memcpy(ptrs, buf + 4, (size_t)read_count * sizeof(WirePointer));
+        }
+        apply_frame(global_ufd, &st, ptrs, read_count, flags);
+    }
+
+    reset_touch_state(global_ufd, &st);
+    pthread_mutex_lock(&tx_mtx);
+    global_udp_fd = -1;
+    has_udp_peer = 0;
+    pthread_mutex_unlock(&tx_mtx);
+    close(fd);
+    return NULL;
+}
+
 static void *adb_watch_thread(void *arg) {
     int port = *(int *)arg;
     char cmd[256];
@@ -858,13 +1006,16 @@ int main(int argc, char **argv) {
     printf("[tabpad] created uinput devices: Touchpad (%dx%d @ %d u/mm) + Media Keys\n",
            MAX_X + 1, MAX_Y + 1, RES_UNITS_PER_MM);
 
-    pthread_t adb_thr, orgb_thr, bt_thr;
+    int udp_port = DEFAULT_UDP_PORT;
+    pthread_t adb_thr, orgb_thr, bt_thr, udp_thr;
     pthread_create(&adb_thr, NULL, adb_watch_thread, &port);
     pthread_detach(adb_thr);
     pthread_create(&orgb_thr, NULL, openrgb_sync_thread, NULL);
     pthread_detach(orgb_thr);
     pthread_create(&bt_thr, NULL, bt_rfcomm_dbus_thread, NULL);
     pthread_detach(bt_thr);
+    pthread_create(&udp_thr, NULL, udp_server_thread, &udp_port);
+    pthread_detach(udp_thr);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {

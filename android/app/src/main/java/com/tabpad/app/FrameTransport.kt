@@ -2,6 +2,7 @@ package com.tabpad.app
 
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -51,6 +52,8 @@ class FrameTransport(
     @Volatile private var connected = false
     @Volatile private var forceReconnect = false
     @Volatile private var activeSocket: Socket? = null
+    @Volatile private var lastPingSentNs: Long = 0L
+    @Volatile private var measuredRttMs: Float = -1f
     private var workerThread: Thread? = null
 
     override fun sendTouchFrame(
@@ -88,7 +91,11 @@ class FrameTransport(
         enqueue(mediaBuf, 4, isMoveOnly = false)
     }
 
-    override fun statusLabel(): String = if (connected) "USB · Conectado" else "USB · Esperando PC..."
+    override fun rttMs(): Float = measuredRttMs
+
+    override fun statusLabel(): String = if (connected) {
+        if (measuredRttMs >= 0f) "USB · Conectado (${String.format("%.1f", measuredRttMs)} ms)" else "USB · Conectado"
+    } else "USB · Esperando PC..."
 
     private fun enqueue(src: ByteArray, len: Int, isMoveOnly: Boolean) {
         synchronized(lock) {
@@ -193,12 +200,15 @@ class FrameTransport(
                 val out: OutputStream = socket.getOutputStream()
                 val inp: InputStream = socket.getInputStream()
 
+                lastPingSentNs = SystemClock.elapsedRealtimeNanos()
                 out.write(pingPacket)
                 out.flush()
                 val firstPong = inp.read()
                 if (firstPong != (MAGIC.toInt() and 0xFF)) {
                     throw java.io.IOException("Server handshake failed")
                 }
+                measuredRttMs = (SystemClock.elapsedRealtimeNanos() - lastPingSentNs) / 1_000_000f
+                Log.i("TabPadUSB", "USB handshake RTT=${String.format("%.2f", measuredRttMs)} ms")
 
                 clearBuffers()
                 connected = true
@@ -211,7 +221,14 @@ class FrameTransport(
                         while (running && !sockRef.isClosed && !forceReconnect) {
                             val b = inp.read()
                             if (b < 0) break
-                            if (b == RGB_SYNC_MAGIC) {
+                            if (b == (MAGIC.toInt() and 0xFF)) {
+                                val t0 = lastPingSentNs
+                                if (t0 > 0L) {
+                                    val rtt = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+                                    measuredRttMs = rtt
+                                    Log.i("TabPadUSB", "USB RTT=${String.format("%.2f", rtt)} ms (one-way~${String.format("%.2f", rtt / 2f)} ms)")
+                                }
+                            } else if (b == RGB_SYNC_MAGIC) {
                                 if (!readExact(inp, rgbPayload, 5)) break
                                 val mode = rgbPayload[1].toInt() and 0xFF
                                 val r = rgbPayload[2].toInt() and 0xFF
@@ -261,7 +278,8 @@ class FrameTransport(
 
                     val now = SystemClock.uptimeMillis()
                     if (now - lastPingMs >= PING_INTERVAL_MS) {
-                        out.write(pingPacket)
+                        lastPingSentNs = SystemClock.elapsedRealtimeNanos()
+                out.write(pingPacket)
                         lastPingMs = now
                     }
                 }
@@ -270,6 +288,7 @@ class FrameTransport(
                 break
             } catch (_: Exception) {
                 connected = false
+                measuredRttMs = -1f
                 onConnectionChanged(false)
                 try {
                     Thread.sleep(450)
@@ -279,6 +298,7 @@ class FrameTransport(
             } finally {
                 activeSocket = null
                 connected = false
+                measuredRttMs = -1f
                 onConnectionChanged(false)
                 try { socket?.close() } catch (_: Exception) {}
                 rxThread?.interrupt()

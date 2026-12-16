@@ -6,6 +6,7 @@ class TabPadPrefs(context: Context) {
     companion object {
         const val CONN_BLUETOOTH = 0
         const val CONN_USB = 1
+        const val CONN_WIFI = 2
 
         const val THEME_OLED = 0
         const val THEME_DARK = 1
@@ -33,8 +34,12 @@ class TabPadPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("tabpad_prefs", Context.MODE_PRIVATE)
 
     var connectionMode: Int
-        get() = prefs.getInt("connection_mode", CONN_BLUETOOTH).coerceIn(0, 1)
-        set(v) = prefs.edit().putInt("connection_mode", v.coerceIn(0, 1)).apply()
+        get() = prefs.getInt("connection_mode", CONN_WIFI).coerceIn(0, 2)
+        set(v) = prefs.edit().putInt("connection_mode", v.coerceIn(0, 2)).apply()
+
+    var lastWifiHost: String?
+        get() = prefs.getString("last_wifi_host", null)
+        set(v) = prefs.edit().putString("last_wifi_host", v).apply()
 
     var lastBtAddress: String?
         get() = prefs.getString("last_bt_address", null)

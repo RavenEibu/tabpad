@@ -89,7 +89,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Connection mode: Bluetooth HID vs USB -->
+        <!-- Connection mode: Wi-Fi UDP / Bluetooth / USB -->
         <com.google.android.material.button.MaterialButtonToggleGroup
             android:id="@+id/toggleConnectionMode"
             android:layout_width="match_parent"
@@ -99,11 +99,22 @@
             app:singleSelection="true">
 
             <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnConnWifi"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:paddingHorizontal="4dp"
+                android:text="Wi-Fi"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnConnBluetooth"
                 style="?attr/materialButtonOutlinedStyle"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:paddingHorizontal="4dp"
                 android:text="Bluetooth"
                 android:textSize="12sp" />
 
@@ -113,9 +124,22 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="USB (baja latencia)"
+                android:paddingHorizontal="4dp"
+                android:text="USB"
                 android:textSize="12sp" />
         </com.google.android.material.button.MaterialButtonToggleGroup>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnWifiSetIp"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:layout_marginTop="8dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Ingresar IP manual (opcional)"
+            android:textSize="12sp"
+            android:visibility="gone" />
 
         <LinearLayout
             android:id="@+id/layoutBtControls"

@@ -18,4 +18,5 @@ interface TouchpadTransport {
     fun reconnect()
     fun stop()
     fun statusLabel(): String
+    fun rttMs(): Float
 }

@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -39,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var haptics: HapticEngine
     private lateinit var usbTransport: FrameTransport
     private lateinit var btTransport: BluetoothRfcommTransport
+    private lateinit var wifiTransport: WifiUdpTransport
     private lateinit var activeTransport: TouchpadTransport
     private lateinit var touchpadView: TouchpadView
 
@@ -94,7 +96,32 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        activeTransport = if (prefs.connectionMode == TabPadPrefs.CONN_USB) usbTransport else btTransport
+        wifiTransport = WifiUdpTransport(
+            context = this,
+            prefs = prefs,
+            port = 6970,
+            onConnectionChanged = { connected ->
+                if (prefs.connectionMode == TabPadPrefs.CONN_WIFI && ::touchpadView.isInitialized) {
+                    touchpadView.isConnected = connected
+                    touchpadView.flashHud()
+                }
+            },
+            onOpenRgbSync = { mode, r, g, b ->
+                lastOpenRgbMode = mode
+                if (r != 0 || g != 0 || b != 0) {
+                    lastOpenRgbColor = Color.rgb(r, g, b)
+                }
+                if (::touchpadView.isInitialized) {
+                    touchpadView.updateOpenRgb(mode, r, g, b)
+                }
+            }
+        )
+
+        activeTransport = when (prefs.connectionMode) {
+            TabPadPrefs.CONN_USB -> usbTransport
+            TabPadPrefs.CONN_BLUETOOTH -> btTransport
+            else -> wifiTransport
+        }
 
         touchpadView = TouchpadView(
             context = this,
@@ -123,6 +150,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        wifiTransport.stop()
         btTransport.shutdown()
         usbTransport.stop()
         super.onDestroy()
@@ -170,21 +198,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startActiveTransport() {
-        if (prefs.connectionMode == TabPadPrefs.CONN_BLUETOOTH) {
-            activeTransport = btTransport
-            if (!btTransport.isSupported()) {
-                Toast.makeText(this, "Bluetooth HID requiere Android 9+", Toast.LENGTH_SHORT).show()
-                return
+        when (prefs.connectionMode) {
+            TabPadPrefs.CONN_BLUETOOTH -> {
+                activeTransport = btTransport
+                if (!btTransport.isSupported()) {
+                    Toast.makeText(this, "Bluetooth no disponible", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                if (!hasBluetoothPerms()) {
+                    requestBluetoothPerms()
+                    return
+                }
+                btTransport.start()
             }
-            if (!hasBluetoothPerms()) {
-                requestBluetoothPerms()
-                return
+            TabPadPrefs.CONN_USB -> {
+                activeTransport = usbTransport
+                usbTransport.start()
             }
-            btTransport.start()
-        } else {
-            activeTransport = usbTransport
-            usbTransport.start()
+            else -> {
+                activeTransport = wifiTransport
+                wifiTransport.start()
+            }
         }
+    }
+
+    private fun showManualIpDialog() {
+        val input = EditText(this).apply {
+            hint = "Ej: 192.168.1.87"
+            setText(prefs.lastWifiHost ?: "")
+            setPadding(48, 32, 48, 24)
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("IP de la PC (UDP :6970)")
+            .setView(input)
+            .setPositiveButton("Conectar") { _, _ ->
+                val ip = input.text.toString().trim()
+                if (ip.isNotEmpty()) {
+                    wifiTransport.setManualHost(ip)
+                    touchpadView.flashHud()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     private fun switchConnectionMode(newMode: Int) {
@@ -281,6 +336,7 @@ class MainActivity : AppCompatActivity() {
         val btnClose = view.findViewById<MaterialButton>(R.id.btnCloseSheet)
         val btnReconnect = view.findViewById<MaterialButton>(R.id.btnReconnect)
         val toggleConn = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleConnectionMode)
+        val btnWifiIp = view.findViewById<MaterialButton>(R.id.btnWifiSetIp)
         val layoutBt = view.findViewById<LinearLayout>(R.id.layoutBtControls)
         val btnBtPick = view.findViewById<MaterialButton>(R.id.btnBtPickHost)
         val btnBtDiscoverable = view.findViewById<MaterialButton>(R.id.btnBtDiscoverable)
@@ -318,10 +374,15 @@ class MainActivity : AppCompatActivity() {
             statusDot.setBackgroundColor(if (connected) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B"))
             tvStatus.text = activeTransport.statusLabel()
             layoutBt.visibility = if (prefs.connectionMode == TabPadPrefs.CONN_BLUETOOTH) View.VISIBLE else View.GONE
+            btnWifiIp.visibility = if (prefs.connectionMode == TabPadPrefs.CONN_WIFI) View.VISIBLE else View.GONE
         }
 
         toggleConn.check(
-            if (prefs.connectionMode == TabPadPrefs.CONN_USB) R.id.btnConnUsb else R.id.btnConnBluetooth
+            when (prefs.connectionMode) {
+                TabPadPrefs.CONN_USB -> R.id.btnConnUsb
+                TabPadPrefs.CONN_BLUETOOTH -> R.id.btnConnBluetooth
+                else -> R.id.btnConnWifi
+            }
         )
         refreshConnStatusUi()
 
@@ -455,9 +516,18 @@ class MainActivity : AppCompatActivity() {
 
         toggleConn.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            val mode = if (checkedId == R.id.btnConnUsb) TabPadPrefs.CONN_USB else TabPadPrefs.CONN_BLUETOOTH
+            val mode = when (checkedId) {
+                R.id.btnConnUsb -> TabPadPrefs.CONN_USB
+                R.id.btnConnBluetooth -> TabPadPrefs.CONN_BLUETOOTH
+                else -> TabPadPrefs.CONN_WIFI
+            }
             switchConnectionMode(mode)
             refreshConnStatusUi()
+        }
+
+        btnWifiIp.setOnClickListener {
+            sheet.dismiss()
+            showManualIpDialog()
         }
 
         btnBtPick.setOnClickListener {

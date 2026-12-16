@@ -32,7 +32,7 @@ class BluetoothRfcommTransport(
         private val TABPAD_UUID: UUID = UUID.fromString("7a01b2c3-4d5e-6f70-8a9b-0c1d2e3f4a5b")
         private const val MAX_PACKET_SIZE = 4 + 10 * 8
         private const val EVENT_RING_CAPACITY = 32
-        private const val PING_INTERVAL_MS = 800L
+        private const val PING_INTERVAL_MS = 160L
         private const val MAGIC: Byte = 0x54
         private const val RGB_SYNC_MAGIC: Int = 0x55
         private const val VERSION: Byte = 1
@@ -66,6 +66,9 @@ class BluetoothRfcommTransport(
     @Volatile private var connectedHostName: String? = null
     @Volatile private var connectingHostName: String? = null
     @Volatile private var activeSocket: BluetoothSocket? = null
+    @Volatile private var lastPingSentNs: Long = 0L
+    @Volatile private var measuredRttMs: Float = -1f
+    private var coalescedMoves = 0
     private var workerThread: Thread? = null
 
     fun isSupported(): Boolean = btAdapter != null
@@ -154,11 +157,13 @@ class BluetoothRfcommTransport(
         enqueue(mediaBuf, 4, isMoveOnly = false)
     }
 
+    override fun rttMs(): Float = measuredRttMs
+
     override fun statusLabel(): String {
         val host = connectedHostName
         val trying = connectingHostName
         return when {
-            connected && host != null -> "BT · $host"
+            connected && host != null -> if (measuredRttMs >= 0f) "BT · $host (${String.format("%.1f", measuredRttMs)} ms)" else "BT · $host"
             !isBluetoothEnabled() -> "BT · Bluetooth apagado"
             trying != null -> "BT · Conectando a $trying..."
             else -> "BT · Esperando PC..."
@@ -168,6 +173,7 @@ class BluetoothRfcommTransport(
     private fun enqueue(src: ByteArray, len: Int, isMoveOnly: Boolean) {
         synchronized(lock) {
             if (isMoveOnly) {
+                if (hasPendingMove) coalescedMoves++
                 System.arraycopy(src, 0, moveBuf, 0, len)
                 moveLen = len
                 hasPendingMove = true
@@ -304,12 +310,15 @@ class BluetoothRfcommTransport(
                     val inp: InputStream = socket.inputStream
 
                     // Live ping/pong handshake
+                    lastPingSentNs = SystemClock.elapsedRealtimeNanos()
                     out.write(pingPacket)
                     out.flush()
                     val firstPong = inp.read()
                     if (firstPong != (MAGIC.toInt() and 0xFF)) {
                         throw java.io.IOException("Bad RFCOMM handshake")
                     }
+                    measuredRttMs = (SystemClock.elapsedRealtimeNanos() - lastPingSentNs) / 1_000_000f
+                    Log.i(TAG, "RFCOMM handshake RTT=${String.format("%.2f", measuredRttMs)} ms")
 
                     clearBuffers()
                     prefs.lastBtAddress = dev.address
@@ -327,7 +336,16 @@ class BluetoothRfcommTransport(
                             while (running && sockRef.isConnected && !forceReconnect) {
                                 val b = inp.read()
                                 if (b < 0) break
-                                if (b == RGB_SYNC_MAGIC) {
+                                if (b == (MAGIC.toInt() and 0xFF)) {
+                                    val t0 = lastPingSentNs
+                                    if (t0 > 0L) {
+                                        val rtt = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+                                        measuredRttMs = rtt
+                                        val dropped = coalescedMoves
+                                        coalescedMoves = 0
+                                        Log.i(TAG, "BT RTT=${String.format("%.2f", rtt)} ms (one-way~${String.format("%.2f", rtt / 2f)} ms) coalesced=$dropped")
+                                    }
+                                } else if (b == RGB_SYNC_MAGIC) {
                                     if (!readExact(inp, rgbPayload, 5)) break
                                     val mode = rgbPayload[1].toInt() and 0xFF
                                     val r = rgbPayload[2].toInt() and 0xFF
@@ -373,11 +391,14 @@ class BluetoothRfcommTransport(
 
                         if (nBytes > 0) {
                             out.write(txBuf, 0, nBytes)
+                            out.flush()
                         }
 
                         val now = SystemClock.uptimeMillis()
                         if (now - lastPingMs >= PING_INTERVAL_MS) {
+                            lastPingSentNs = SystemClock.elapsedRealtimeNanos()
                             out.write(pingPacket)
+                            out.flush()
                             lastPingMs = now
                         }
                     }
@@ -390,6 +411,7 @@ class BluetoothRfcommTransport(
                     activeSocket = null
                     connected = false
                     connectedHostName = null
+                    measuredRttMs = -1f
                     connectingHostName = null
                     onConnectionChanged(false, null)
                     try { socket?.close() } catch (_: Exception) {}

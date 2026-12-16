@@ -323,6 +323,8 @@ class BluetoothHidTransport(
         hidDevice = null
     }
 
+    override fun rttMs(): Float = -1f
+
     override fun statusLabel(): String {
         val host = connectedHost
         val err = registerError
