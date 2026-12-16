@@ -1,12 +1,18 @@
 package com.tabpad.app
 
+import android.graphics.Color
 import android.os.Bundle
+import android.view.View
 import android.view.WindowManager
-import androidx.appcompat.app.AlertDialog
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.sidesheet.SideSheetDialog
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -14,6 +20,8 @@ import java.util.concurrent.LinkedBlockingQueue
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var prefs: TabPadPrefs
+    private lateinit var haptics: HapticEngine
     private lateinit var touchpadView: TouchpadView
     private val sendQueue = LinkedBlockingQueue<ByteArray>(128)
     @Volatile
@@ -22,21 +30,24 @@ class MainActivity : AppCompatActivity() {
     private var forceReconnect = false
     private var activeSocket: Socket? = null
     private var workerThread: Thread? = null
-    private var keepScreenOn = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        prefs = TabPadPrefs(this)
+        haptics = HapticEngine(this, prefs)
+        applyKeepScreenOn()
 
         touchpadView = TouchpadView(
             context = this,
+            prefs = prefs,
+            haptics = haptics,
             onFrame = { frame ->
                 if (!sendQueue.offer(frame)) {
                     sendQueue.poll()
                     sendQueue.offer(frame)
                 }
             },
-            onMenuClick = { showMenu() }
+            onMenuClick = { showSideSheetMenu() }
         )
         setContentView(touchpadView)
         hideSystemBars()
@@ -53,39 +64,120 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
-    private fun showMenu() {
-        val status = if (touchpadView.isConnected) "USB · Conectado" else "Esperando PC..."
-        val items = arrayOf(
-            "Estado: $status",
-            "Feedback táctil: ${if (touchpadView.showTouchFeedback) "Activado" else "Desactivado"}",
-            "Modo OLED estricto (oculta ···): ${if (touchpadView.strictOledMode) "Sí" else "No"}",
-            "Mantener pantalla encendida: ${if (keepScreenOn) "Sí" else "No"}",
-            "Reconectar USB"
-        )
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("TabPad")
-            .setItems(items) { _, which ->
-                when (which) {
-                    1 -> touchpadView.showTouchFeedback = !touchpadView.showTouchFeedback
-                    2 -> touchpadView.strictOledMode = !touchpadView.strictOledMode
-                    3 -> {
-                        keepScreenOn = !keepScreenOn
-                        if (keepScreenOn) {
-                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        } else {
-                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        }
-                    }
-                    4 -> {
-                        forceReconnect = true
-                        try { activeSocket?.close() } catch (_: Exception) {}
-                        touchpadView.flashHud()
-                    }
-                }
-                hideSystemBars()
+    private fun applyKeepScreenOn() {
+        if (prefs.keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun showSideSheetMenu() {
+        val sheet = SideSheetDialog(this)
+        val view = layoutInflater.inflate(R.layout.side_sheet_menu, null)
+        sheet.setContentView(view)
+
+        val statusDot = view.findViewById<View>(R.id.statusDot)
+        val tvStatus = view.findViewById<TextView>(R.id.tvConnectionStatus)
+        val btnClose = view.findViewById<MaterialButton>(R.id.btnCloseSheet)
+        val btnReconnect = view.findViewById<MaterialButton>(R.id.btnReconnect)
+
+        val tvNoVib = view.findViewById<TextView>(R.id.tvNoVibratorNote)
+        val switchHaptics = view.findViewById<MaterialSwitch>(R.id.switchHaptics)
+        val toggleStrength = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleHapticStrength)
+        val switchHapticTouch = view.findViewById<MaterialSwitch>(R.id.switchHapticTouch)
+        val switchHapticMultitouch = view.findViewById<MaterialSwitch>(R.id.switchHapticMultitouch)
+
+        val switchStrictOled = view.findViewById<MaterialSwitch>(R.id.switchStrictOled)
+        val switchTouchFeedback = view.findViewById<MaterialSwitch>(R.id.switchTouchFeedback)
+        val switchKeepScreenOn = view.findViewById<MaterialSwitch>(R.id.switchKeepScreenOn)
+
+        val connected = touchpadView.isConnected
+        statusDot.setBackgroundColor(if (connected) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B"))
+        tvStatus.text = if (connected) "USB · Conectado" else "Esperando PC..."
+
+        if (!haptics.hasVibrator) {
+            tvNoVib.visibility = View.VISIBLE
+        }
+
+        fun updateHapticSubControls(enabled: Boolean) {
+            toggleStrength.isEnabled = enabled
+            for (i in 0 until toggleStrength.childCount) {
+                toggleStrength.getChildAt(i).isEnabled = enabled
             }
-            .setOnDismissListener { hideSystemBars() }
-            .show()
+            switchHapticTouch.isEnabled = enabled
+            switchHapticMultitouch.isEnabled = enabled
+        }
+
+        switchHaptics.isChecked = prefs.hapticsEnabled
+        val initialStrengthId = when (prefs.hapticStrength) {
+            0 -> R.id.btnHapticLow
+            2 -> R.id.btnHapticHigh
+            else -> R.id.btnHapticMedium
+        }
+        toggleStrength.check(initialStrengthId)
+        switchHapticTouch.isChecked = prefs.hapticOnTouch
+        switchHapticMultitouch.isChecked = prefs.hapticOnMultitouch
+        updateHapticSubControls(prefs.hapticsEnabled)
+
+        switchStrictOled.isChecked = prefs.strictOledMode
+        switchTouchFeedback.isChecked = prefs.showTouchFeedback
+        switchKeepScreenOn.isChecked = prefs.keepScreenOn
+
+        btnClose.setOnClickListener { sheet.dismiss() }
+        btnReconnect.setOnClickListener {
+            forceReconnect = true
+            try { activeSocket?.close() } catch (_: Exception) {}
+            touchpadView.flashHud()
+            sheet.dismiss()
+        }
+
+        switchHaptics.setOnCheckedChangeListener { _, isChecked ->
+            prefs.hapticsEnabled = isChecked
+            updateHapticSubControls(isChecked)
+            if (isChecked) haptics.preview(view)
+        }
+
+        toggleStrength.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.hapticStrength = when (checkedId) {
+                R.id.btnHapticLow -> 0
+                R.id.btnHapticHigh -> 2
+                else -> 1
+            }
+            if (prefs.hapticsEnabled) haptics.preview(view)
+        }
+
+        switchHapticTouch.setOnCheckedChangeListener { _, isChecked ->
+            prefs.hapticOnTouch = isChecked
+            if (isChecked && prefs.hapticsEnabled) haptics.preview(view)
+        }
+
+        switchHapticMultitouch.setOnCheckedChangeListener { _, isChecked ->
+            prefs.hapticOnMultitouch = isChecked
+            if (isChecked && prefs.hapticsEnabled) haptics.preview(view)
+        }
+
+        switchStrictOled.setOnCheckedChangeListener { _, isChecked ->
+            prefs.strictOledMode = isChecked
+            touchpadView.refreshAppearance()
+        }
+
+        switchTouchFeedback.setOnCheckedChangeListener { _, isChecked ->
+            prefs.showTouchFeedback = isChecked
+            touchpadView.refreshAppearance()
+        }
+
+        switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
+            prefs.keepScreenOn = isChecked
+            applyKeepScreenOn()
+        }
+
+        sheet.setOnDismissListener {
+            hideSystemBars()
+            touchpadView.flashHud()
+        }
+        sheet.show()
     }
 
     private fun hideSystemBars() {
