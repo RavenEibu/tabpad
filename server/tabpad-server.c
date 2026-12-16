@@ -5,8 +5,9 @@
 #include <linux/input.h>
 #include <linux/uinput.h>
 #include <netinet/in.h>
-#include <pthread.h>
+#include <netinet/ip.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #define DEFAULT_PORT 6969
 #define PROTO_MAGIC 0x54
 #define PROTO_VERSION 1
+#define MAX_BATCH_EVENTS 96
 
 static volatile sig_atomic_t running = 1;
 
@@ -31,15 +33,26 @@ static void handle_sig(int sig) {
     running = 0;
 }
 
-static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
-    struct input_event ie;
-    memset(&ie, 0, sizeof(ie));
-    ie.type = type;
-    ie.code = code;
-    ie.value = val;
-    if (write(fd, &ie, sizeof(ie)) < 0) {
-        /* ignore transient write errors on shutdown */
-    }
+typedef struct {
+    struct input_event evs[MAX_BATCH_EVENTS];
+    int n;
+} EventBatch;
+
+static inline void batch_push(EventBatch *b, uint16_t type, uint16_t code, int32_t val) {
+    if (b->n >= MAX_BATCH_EVENTS) return;
+    struct input_event *ie = &b->evs[b->n++];
+    ie->time.tv_sec = 0;
+    ie->time.tv_usec = 0;
+    ie->type = type;
+    ie->code = code;
+    ie->value = val;
+}
+
+static inline void batch_flush(int fd, EventBatch *b) {
+    if (b->n <= 0) return;
+    ssize_t unused = write(fd, b->evs, (size_t)b->n * sizeof(struct input_event));
+    (void)unused;
+    b->n = 0;
 }
 
 static void setup_abs(int fd, uint16_t code, int32_t min_v, int32_t max_v, int32_t res) {
@@ -113,29 +126,35 @@ typedef struct {
 
 typedef struct {
     int slot_id[MAX_SLOTS];
+    int32_t last_x[MAX_SLOTS];
+    int32_t last_y[MAX_SLOTS];
     int prev_active;
     int prev_btn_left;
 } TouchState;
 
 static void reset_touch_state(int ufd, TouchState *st) {
+    EventBatch b = { .n = 0 };
     int any = 0;
     for (int s = 0; s < MAX_SLOTS; s++) {
         if (st->slot_id[s] != -1) {
-            emit(ufd, EV_ABS, ABS_MT_SLOT, s);
-            emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            batch_push(&b, EV_ABS, ABS_MT_SLOT, s);
+            batch_push(&b, EV_ABS, ABS_MT_TRACKING_ID, -1);
             st->slot_id[s] = -1;
+            st->last_x[s] = -1;
+            st->last_y[s] = -1;
             any = 1;
         }
     }
     if (any || st->prev_active > 0 || st->prev_btn_left) {
-        emit(ufd, EV_KEY, BTN_TOUCH, 0);
-        emit(ufd, EV_KEY, BTN_LEFT, 0);
-        emit(ufd, EV_KEY, BTN_TOOL_FINGER, 0);
-        emit(ufd, EV_KEY, BTN_TOOL_DOUBLETAP, 0);
-        emit(ufd, EV_KEY, BTN_TOOL_TRIPLETAP, 0);
-        emit(ufd, EV_KEY, BTN_TOOL_QUADTAP, 0);
-        emit(ufd, EV_KEY, BTN_TOOL_QUINTTAP, 0);
-        emit(ufd, EV_SYN, SYN_REPORT, 0);
+        batch_push(&b, EV_KEY, BTN_TOUCH, 0);
+        batch_push(&b, EV_KEY, BTN_LEFT, 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_FINGER, 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_DOUBLETAP, 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_TRIPLETAP, 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_QUADTAP, 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_QUINTTAP, 0);
+        batch_push(&b, EV_SYN, SYN_REPORT, 0);
+        batch_flush(ufd, &b);
     }
     st->prev_active = 0;
     st->prev_btn_left = 0;
@@ -143,6 +162,7 @@ static void reset_touch_state(int ufd, TouchState *st) {
 
 static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_t count, uint8_t flags) {
     if (count > MAX_SLOTS) count = MAX_SLOTS;
+    EventBatch b = { .n = 0 };
 
     /* 1. Release slots no longer present */
     for (int s = 0; s < MAX_SLOTS; s++) {
@@ -155,17 +175,19 @@ static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_
             }
         }
         if (!found) {
-            emit(ufd, EV_ABS, ABS_MT_SLOT, s);
-            emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            batch_push(&b, EV_ABS, ABS_MT_SLOT, s);
+            batch_push(&b, EV_ABS, ABS_MT_TRACKING_ID, -1);
             st->slot_id[s] = -1;
+            st->last_x[s] = -1;
+            st->last_y[s] = -1;
         }
     }
 
-    /* 2. Update/allocate active slots */
+    /* 2. Update/allocate active slots (emit only changed coords) */
     for (uint8_t i = 0; i < count; i++) {
         int32_t pid = ptrs[i].id;
-        uint16_t x = ptrs[i].x > MAX_X ? MAX_X : ptrs[i].x;
-        uint16_t y = ptrs[i].y > MAX_Y ? MAX_Y : ptrs[i].y;
+        int32_t x = ptrs[i].x > MAX_X ? MAX_X : ptrs[i].x;
+        int32_t y = ptrs[i].y > MAX_Y ? MAX_Y : ptrs[i].y;
 
         int slot = -1;
         int is_new = 0;
@@ -187,36 +209,49 @@ static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_
         }
         if (slot == -1) continue;
 
-        emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
-        if (is_new) {
-            emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, pid & 0xFFFF);
+        if (is_new || st->last_x[slot] != x || st->last_y[slot] != y) {
+            batch_push(&b, EV_ABS, ABS_MT_SLOT, slot);
+            if (is_new) {
+                batch_push(&b, EV_ABS, ABS_MT_TRACKING_ID, pid & 0xFFFF);
+            }
+            if (is_new || st->last_x[slot] != x) {
+                batch_push(&b, EV_ABS, ABS_MT_POSITION_X, x);
+                st->last_x[slot] = x;
+            }
+            if (is_new || st->last_y[slot] != y) {
+                batch_push(&b, EV_ABS, ABS_MT_POSITION_Y, y);
+                st->last_y[slot] = y;
+            }
         }
-        emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
-        emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
     }
 
     /* 3. Single-touch mirror + finger count tool bits */
     if (count > 0) {
-        uint16_t x0 = ptrs[0].x > MAX_X ? MAX_X : ptrs[0].x;
-        uint16_t y0 = ptrs[0].y > MAX_Y ? MAX_Y : ptrs[0].y;
-        emit(ufd, EV_ABS, ABS_X, x0);
-        emit(ufd, EV_ABS, ABS_Y, y0);
+        int32_t x0 = ptrs[0].x > MAX_X ? MAX_X : ptrs[0].x;
+        int32_t y0 = ptrs[0].y > MAX_Y ? MAX_Y : ptrs[0].y;
+        batch_push(&b, EV_ABS, ABS_X, x0);
+        batch_push(&b, EV_ABS, ABS_Y, y0);
     }
 
-    emit(ufd, EV_KEY, BTN_TOUCH, count > 0 ? 1 : 0);
-    emit(ufd, EV_KEY, BTN_TOOL_FINGER, count == 1 ? 1 : 0);
-    emit(ufd, EV_KEY, BTN_TOOL_DOUBLETAP, count == 2 ? 1 : 0);
-    emit(ufd, EV_KEY, BTN_TOOL_TRIPLETAP, count == 3 ? 1 : 0);
-    emit(ufd, EV_KEY, BTN_TOOL_QUADTAP, count == 4 ? 1 : 0);
-    emit(ufd, EV_KEY, BTN_TOOL_QUINTTAP, count >= 5 ? 1 : 0);
+    if (count != st->prev_active) {
+        batch_push(&b, EV_KEY, BTN_TOUCH, count > 0 ? 1 : 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_FINGER, count == 1 ? 1 : 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_DOUBLETAP, count == 2 ? 1 : 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_TRIPLETAP, count == 3 ? 1 : 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_QUADTAP, count == 4 ? 1 : 0);
+        batch_push(&b, EV_KEY, BTN_TOOL_QUINTTAP, count >= 5 ? 1 : 0);
+    }
 
     int btn_left = (flags & 1) ? 1 : 0;
     if (btn_left != st->prev_btn_left) {
-        emit(ufd, EV_KEY, BTN_LEFT, btn_left);
+        batch_push(&b, EV_KEY, BTN_LEFT, btn_left);
         st->prev_btn_left = btn_left;
     }
 
-    emit(ufd, EV_SYN, SYN_REPORT, 0);
+    if (b.n > 0) {
+        batch_push(&b, EV_SYN, SYN_REPORT, 0);
+        batch_flush(ufd, &b);
+    }
     st->prev_active = count;
 }
 
@@ -304,11 +339,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("[tabpad] listening on 127.0.0.1:%d\n", port);
+    printf("[tabpad] listening on 127.0.0.1:%d (low-latency batched uinput)\n", port);
     fflush(stdout);
 
     TouchState st;
-    for (int i = 0; i < MAX_SLOTS; i++) st.slot_id[i] = -1;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        st.slot_id[i] = -1;
+        st.last_x[i] = -1;
+        st.last_y[i] = -1;
+    }
     st.prev_active = 0;
     st.prev_btn_left = 0;
 
@@ -319,7 +358,10 @@ int main(int argc, char **argv) {
             perror("accept");
             break;
         }
+        int tos = IPTOS_LOWDELAY;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+        setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
+        setsockopt(cfd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
         printf("[tabpad] tablet connected\n");
         fflush(stdout);
 
@@ -339,13 +381,13 @@ int main(int argc, char **argv) {
                 if (read_exact(cfd, ptrs, read_count * sizeof(WirePointer)) <= 0) break;
             }
             if (count > MAX_SLOTS) {
-                /* drain excess pointers if any */
                 WirePointer dummy;
                 for (uint8_t k = MAX_SLOTS; k < count; k++) {
                     if (read_exact(cfd, &dummy, sizeof(dummy)) <= 0) goto disconnect;
                 }
             }
             apply_frame(ufd, &st, ptrs, read_count, flags);
+            setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
         }
 disconnect:
         reset_touch_state(ufd, &st);

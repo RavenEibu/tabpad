@@ -1,53 +1,56 @@
 package com.tabpad.app
 
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.color.DynamicColors
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.sidesheet.SideSheetDialog
-import java.io.OutputStream
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.util.concurrent.LinkedBlockingQueue
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: TabPadPrefs
     private lateinit var haptics: HapticEngine
+    private lateinit var transport: FrameTransport
     private lateinit var touchpadView: TouchpadView
-    private val sendQueue = LinkedBlockingQueue<ByteArray>(128)
-    @Volatile
-    private var running = false
-    @Volatile
-    private var forceReconnect = false
-    private var activeSocket: Socket? = null
-    private var workerThread: Thread? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         prefs = TabPadPrefs(this)
+        applyNightMode()
+        if (prefs.themeMode == TabPadPrefs.THEME_SYSTEM) {
+            DynamicColors.applyToActivityIfAvailable(this)
+        }
+        super.onCreate(savedInstanceState)
+
         haptics = HapticEngine(this, prefs)
         applyKeepScreenOn()
+
+        transport = FrameTransport(port = 6969) { connected ->
+            if (::touchpadView.isInitialized) {
+                touchpadView.isConnected = connected
+            }
+        }
 
         touchpadView = TouchpadView(
             context = this,
             prefs = prefs,
             haptics = haptics,
-            onFrame = { frame ->
-                if (!sendQueue.offer(frame)) {
-                    sendQueue.poll()
-                    sendQueue.offer(frame)
-                }
-            },
-            onMenuClick = { showSideSheetMenu() }
+            transport = transport,
+            onMenuClick = { showSideSheetMenu() },
+            onExitTutorial = {
+                prefs.tutorialMode = false
+                touchpadView.flashHud()
+            }
         )
         setContentView(touchpadView)
         hideSystemBars()
@@ -56,12 +59,31 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
-        startNetworkLoop()
+        transport.start()
     }
 
     override fun onPause() {
-        stopNetworkLoop()
+        transport.stop()
         super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::touchpadView.isInitialized) {
+            touchpadView.resolveThemeColors()
+            hideSystemBars()
+        }
+    }
+
+    private fun applyNightMode() {
+        val target = if (prefs.themeMode == TabPadPrefs.THEME_SYSTEM) {
+            AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        } else {
+            AppCompatDelegate.MODE_NIGHT_YES
+        }
+        if (delegate.localNightMode != target) {
+            delegate.localNightMode = target
+        }
     }
 
     private fun applyKeepScreenOn() {
@@ -70,6 +92,12 @@ class MainActivity : AppCompatActivity() {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+    }
+
+    private fun themeHintFor(mode: Int): String = when (mode) {
+        TabPadPrefs.THEME_OLED -> "Negro puro #000000 con auto-ocultado para evitar burn-in."
+        TabPadPrefs.THEME_DARK -> "Superficie oscura con borde sutil y botón ··· visible."
+        else -> "Sigue el tema claro/oscuro y Material You de la tablet."
     }
 
     private fun showSideSheetMenu() {
@@ -81,6 +109,12 @@ class MainActivity : AppCompatActivity() {
         val tvStatus = view.findViewById<TextView>(R.id.tvConnectionStatus)
         val btnClose = view.findViewById<MaterialButton>(R.id.btnCloseSheet)
         val btnReconnect = view.findViewById<MaterialButton>(R.id.btnReconnect)
+        val btnTutorial = view.findViewById<MaterialButton>(R.id.btnTutorialMode)
+
+        val toggleTheme = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleThemeMode)
+        val tvThemeHint = view.findViewById<TextView>(R.id.tvThemeHint)
+        val switchTouchFeedback = view.findViewById<MaterialSwitch>(R.id.switchTouchFeedback)
+        val switchKeepScreenOn = view.findViewById<MaterialSwitch>(R.id.switchKeepScreenOn)
 
         val tvNoVib = view.findViewById<TextView>(R.id.tvNoVibratorNote)
         val switchHaptics = view.findViewById<MaterialSwitch>(R.id.switchHaptics)
@@ -88,17 +122,29 @@ class MainActivity : AppCompatActivity() {
         val switchHapticTouch = view.findViewById<MaterialSwitch>(R.id.switchHapticTouch)
         val switchHapticMultitouch = view.findViewById<MaterialSwitch>(R.id.switchHapticMultitouch)
 
-        val switchStrictOled = view.findViewById<MaterialSwitch>(R.id.switchStrictOled)
-        val switchTouchFeedback = view.findViewById<MaterialSwitch>(R.id.switchTouchFeedback)
-        val switchKeepScreenOn = view.findViewById<MaterialSwitch>(R.id.switchKeepScreenOn)
-
         val connected = touchpadView.isConnected
         statusDot.setBackgroundColor(if (connected) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B"))
         tvStatus.text = if (connected) "USB · Conectado" else "Esperando PC..."
 
+        btnTutorial.text = if (prefs.tutorialMode) {
+            "Salir del modo tutorial"
+        } else {
+            "Abrir modo tutorial de gestos"
+        }
+
         if (!haptics.hasVibrator) {
             tvNoVib.visibility = View.VISIBLE
         }
+
+        val initialThemeId = when (prefs.themeMode) {
+            TabPadPrefs.THEME_DARK -> R.id.btnThemeDark
+            TabPadPrefs.THEME_SYSTEM -> R.id.btnThemeSystem
+            else -> R.id.btnThemeOled
+        }
+        toggleTheme.check(initialThemeId)
+        tvThemeHint.text = themeHintFor(prefs.themeMode)
+        switchTouchFeedback.isChecked = prefs.showTouchFeedback
+        switchKeepScreenOn.isChecked = prefs.keepScreenOn
 
         fun updateHapticSubControls(enabled: Boolean) {
             toggleStrength.isEnabled = enabled
@@ -120,16 +166,41 @@ class MainActivity : AppCompatActivity() {
         switchHapticMultitouch.isChecked = prefs.hapticOnMultitouch
         updateHapticSubControls(prefs.hapticsEnabled)
 
-        switchStrictOled.isChecked = prefs.strictOledMode
-        switchTouchFeedback.isChecked = prefs.showTouchFeedback
-        switchKeepScreenOn.isChecked = prefs.keepScreenOn
-
         btnClose.setOnClickListener { sheet.dismiss() }
         btnReconnect.setOnClickListener {
-            forceReconnect = true
-            try { activeSocket?.close() } catch (_: Exception) {}
+            transport.reconnect()
             touchpadView.flashHud()
             sheet.dismiss()
+        }
+        btnTutorial.setOnClickListener {
+            prefs.tutorialMode = !prefs.tutorialMode
+            touchpadView.flashHud()
+            sheet.dismiss()
+        }
+
+        toggleTheme.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val newMode = when (checkedId) {
+                R.id.btnThemeDark -> TabPadPrefs.THEME_DARK
+                R.id.btnThemeSystem -> TabPadPrefs.THEME_SYSTEM
+                else -> TabPadPrefs.THEME_OLED
+            }
+            if (newMode != prefs.themeMode) {
+                prefs.themeMode = newMode
+                tvThemeHint.text = themeHintFor(newMode)
+                sheet.dismiss()
+                recreate()
+            }
+        }
+
+        switchTouchFeedback.setOnCheckedChangeListener { _, isChecked ->
+            prefs.showTouchFeedback = isChecked
+            touchpadView.invalidate()
+        }
+
+        switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
+            prefs.keepScreenOn = isChecked
+            applyKeepScreenOn()
         }
 
         switchHaptics.setOnCheckedChangeListener { _, isChecked ->
@@ -158,21 +229,6 @@ class MainActivity : AppCompatActivity() {
             if (isChecked && prefs.hapticsEnabled) haptics.preview(view)
         }
 
-        switchStrictOled.setOnCheckedChangeListener { _, isChecked ->
-            prefs.strictOledMode = isChecked
-            touchpadView.refreshAppearance()
-        }
-
-        switchTouchFeedback.setOnCheckedChangeListener { _, isChecked ->
-            prefs.showTouchFeedback = isChecked
-            touchpadView.refreshAppearance()
-        }
-
-        switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
-            prefs.keepScreenOn = isChecked
-            applyKeepScreenOn()
-        }
-
         sheet.setOnDismissListener {
             hideSystemBars()
             touchpadView.flashHud()
@@ -186,55 +242,5 @@ class MainActivity : AppCompatActivity() {
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
-    }
-
-    private fun startNetworkLoop() {
-        if (running) return
-        running = true
-        workerThread = Thread({
-            while (running) {
-                var socket: Socket? = null
-                try {
-                    socket = Socket()
-                    socket.tcpNoDelay = true
-                    socket.connect(InetSocketAddress("127.0.0.1", 6969), 1500)
-                    activeSocket = socket
-                    val out: OutputStream = socket.getOutputStream()
-                    touchpadView.isConnected = true
-                    sendQueue.clear()
-
-                    while (running && !socket.isClosed && !forceReconnect) {
-                        val frame = sendQueue.take()
-                        out.write(frame)
-                        out.flush()
-                    }
-                    forceReconnect = false
-                } catch (_: InterruptedException) {
-                    break
-                } catch (_: Exception) {
-                    touchpadView.isConnected = false
-                    try {
-                        Thread.sleep(600)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                } finally {
-                    activeSocket = null
-                    touchpadView.isConnected = false
-                    try {
-                        socket?.close()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-        }, "tabpad-usb-sender").apply { start() }
-    }
-
-    private fun stopNetworkLoop() {
-        running = false
-        try { activeSocket?.close() } catch (_: Exception) {}
-        workerThread?.interrupt()
-        workerThread = null
-        touchpadView.isConnected = false
     }
 }

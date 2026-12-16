@@ -3,7 +3,22 @@ package com.tabpad.app
 import android.content.Context
 
 class TabPadPrefs(context: Context) {
+    companion object {
+        const val THEME_OLED = 0
+        const val THEME_DARK = 1
+        const val THEME_SYSTEM = 2
+    }
+
     private val prefs = context.getSharedPreferences("tabpad_prefs", Context.MODE_PRIVATE)
+
+    // 0 = OLED (#000000 + auto-hide), 1 = No OLED (dark bezel), 2 = System (light/dark + Dynamic Color)
+    var themeMode: Int
+        get() = prefs.getInt("theme_mode", THEME_OLED).coerceIn(0, 2)
+        set(v) = prefs.edit().putInt("theme_mode", v.coerceIn(0, 2)).apply()
+
+    var tutorialMode: Boolean
+        get() = prefs.getBoolean("tutorial_mode", false)
+        set(v) = prefs.edit().putBoolean("tutorial_mode", v).apply()
 
     var hapticsEnabled: Boolean
         get() = prefs.getBoolean("haptics_enabled", true)
@@ -21,10 +36,6 @@ class TabPadPrefs(context: Context) {
     var hapticOnMultitouch: Boolean
         get() = prefs.getBoolean("haptic_on_multitouch", true)
         set(v) = prefs.edit().putBoolean("haptic_on_multitouch", v).apply()
-
-    var strictOledMode: Boolean
-        get() = prefs.getBoolean("strict_oled", true)
-        set(v) = prefs.edit().putBoolean("strict_oled", v).apply()
 
     var showTouchFeedback: Boolean
         get() = prefs.getBoolean("touch_feedback", false)

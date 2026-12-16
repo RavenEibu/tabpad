@@ -1,21 +1,7 @@
 <resources>
-    <style name="Theme.TabPad" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.TabPad" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="android:windowBackground">#000000</item>
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>
-        <item name="colorSurface">#141418</item>
-        <item name="colorSurfaceContainerLow">#141418</item>
-        <item name="colorSurfaceContainer">#1B1C22</item>
-        <item name="colorSurfaceContainerHigh">#24262E</item>
-        <item name="colorPrimary">#60A5FA</item>
-        <item name="colorOnPrimary">#0B1220</item>
-        <item name="colorSecondaryContainer">#1E293B</item>
-        <item name="colorOnSecondaryContainer">#E2E8F0</item>
-        <item name="sideSheetDialogTheme">@style/ThemeOverlay.TabPad.SideSheet</item>
-    </style>
-
-    <style name="ThemeOverlay.TabPad.SideSheet" parent="ThemeOverlay.Material3.SideSheetDialog">
-        <item name="colorSurface">#141418</item>
-        <item name="colorSurfaceContainerLow">#141418</item>
     </style>
 </resources>
