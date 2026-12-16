@@ -2,9 +2,11 @@ package com.tabpad.app
 
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
@@ -95,8 +97,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun themeHintFor(mode: Int): String = when (mode) {
-        TabPadPrefs.THEME_OLED -> "Negro puro #000000 con auto-ocultado para evitar burn-in."
+        TabPadPrefs.THEME_OLED -> "Negro puro #000000 con auto-ocultado y pixel-shift anti burn-in."
         TabPadPrefs.THEME_DARK -> "Superficie oscura con borde sutil y botón ··· visible."
+        TabPadPrefs.THEME_GAMER -> "RGB estilo Keychron: elegí solo borde o pantalla completa."
         else -> "Sigue el tema claro/oscuro y Material You de la tablet."
     }
 
@@ -113,6 +116,15 @@ class MainActivity : AppCompatActivity() {
 
         val toggleTheme = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleThemeMode)
         val tvThemeHint = view.findViewById<TextView>(R.id.tvThemeHint)
+        val layoutRgb = view.findViewById<LinearLayout>(R.id.layoutRgbControls)
+        val toggleRgbZone = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbZone)
+        val toggleRgbEffect = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbEffect)
+        val layoutSwatches = view.findViewById<LinearLayout>(R.id.layoutRgbSwatches)
+        val toggleRgbSpeed = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbSpeed)
+        val toggleRgbBrightness = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbBrightness)
+
+        val switchVolumeEdge = view.findViewById<MaterialSwitch>(R.id.switchVolumeEdge)
+        val switchPixelShift = view.findViewById<MaterialSwitch>(R.id.switchPixelShift)
         val switchTouchFeedback = view.findViewById<MaterialSwitch>(R.id.switchTouchFeedback)
         val switchKeepScreenOn = view.findViewById<MaterialSwitch>(R.id.switchKeepScreenOn)
 
@@ -136,13 +148,90 @@ class MainActivity : AppCompatActivity() {
             tvNoVib.visibility = View.VISIBLE
         }
 
-        val initialThemeId = when (prefs.themeMode) {
-            TabPadPrefs.THEME_DARK -> R.id.btnThemeDark
-            TabPadPrefs.THEME_SYSTEM -> R.id.btnThemeSystem
-            else -> R.id.btnThemeOled
-        }
-        toggleTheme.check(initialThemeId)
+        toggleTheme.check(
+            when (prefs.themeMode) {
+                TabPadPrefs.THEME_DARK -> R.id.btnThemeDark
+                TabPadPrefs.THEME_SYSTEM -> R.id.btnThemeSystem
+                TabPadPrefs.THEME_GAMER -> R.id.btnThemeGamer
+                else -> R.id.btnThemeOled
+            }
+        )
         tvThemeHint.text = themeHintFor(prefs.themeMode)
+        layoutRgb.visibility = if (prefs.themeMode == TabPadPrefs.THEME_GAMER) View.VISIBLE else View.GONE
+
+        toggleRgbZone.check(
+            if (prefs.rgbZone == TabPadPrefs.RGB_ZONE_FULL) R.id.btnRgbZoneFull else R.id.btnRgbZoneBorder
+        )
+        toggleRgbEffect.check(
+            when (prefs.rgbEffect) {
+                TabPadPrefs.RGB_BREATHING -> R.id.btnRgbBreathing
+                TabPadPrefs.RGB_REACTIVE -> R.id.btnRgbReactive
+                TabPadPrefs.RGB_STATIC -> R.id.btnRgbStatic
+                else -> R.id.btnRgbWave
+            }
+        )
+        toggleRgbSpeed.check(
+            when (prefs.rgbSpeed) {
+                0 -> R.id.btnRgbSpeedSlow
+                2 -> R.id.btnRgbSpeedFast
+                else -> R.id.btnRgbSpeedMed
+            }
+        )
+        toggleRgbBrightness.check(
+            when (prefs.rgbBrightness) {
+                0 -> R.id.btnRgbBrightLow
+                2 -> R.id.btnRgbBrightHigh
+                else -> R.id.btnRgbBrightMed
+            }
+        )
+
+        val d = resources.displayMetrics.density
+        val swatchViews = mutableListOf<View>()
+        fun refreshSwatchBorders() {
+            for (i in swatchViews.indices) {
+                val bg = swatchViews[i].background as? GradientDrawable ?: continue
+                val selected = (i == prefs.rgbColorIndex)
+                bg.setStroke(
+                    ((if (selected) 3f else 1f) * d).toInt(),
+                    if (selected) Color.WHITE else Color.parseColor("#475569")
+                )
+            }
+        }
+
+        val totalSwatches = TabPadPrefs.RGB_PALETTE.size + 1
+        for (i in 0 until totalSwatches) {
+            val v = View(this)
+            val sz = (34f * d).toInt()
+            val lp = LinearLayout.LayoutParams(sz, sz)
+            if (i > 0) lp.marginStart = (10f * d).toInt()
+            v.layoutParams = lp
+
+            val drawable = if (i < TabPadPrefs.RGB_PALETTE.size) {
+                GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(TabPadPrefs.RGB_PALETTE[i])
+                }
+            } else {
+                GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(0xFFFF0055.toInt(), 0xFF00FF66.toInt(), 0xFF00F0FF.toInt(), 0xFFC800FF.toInt())
+                ).apply {
+                    shape = GradientDrawable.OVAL
+                }
+            }
+            v.background = drawable
+            v.setOnClickListener {
+                prefs.rgbColorIndex = i
+                refreshSwatchBorders()
+                touchpadView.resolveThemeColors()
+            }
+            swatchViews.add(v)
+            layoutSwatches.addView(v)
+        }
+        refreshSwatchBorders()
+
+        switchVolumeEdge.isChecked = prefs.volumeEdgeEnabled
+        switchPixelShift.isChecked = prefs.pixelShiftEnabled
         switchTouchFeedback.isChecked = prefs.showTouchFeedback
         switchKeepScreenOn.isChecked = prefs.keepScreenOn
 
@@ -156,12 +245,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         switchHaptics.isChecked = prefs.hapticsEnabled
-        val initialStrengthId = when (prefs.hapticStrength) {
-            0 -> R.id.btnHapticLow
-            2 -> R.id.btnHapticHigh
-            else -> R.id.btnHapticMedium
-        }
-        toggleStrength.check(initialStrengthId)
+        toggleStrength.check(
+            when (prefs.hapticStrength) {
+                0 -> R.id.btnHapticLow
+                2 -> R.id.btnHapticHigh
+                else -> R.id.btnHapticMedium
+            }
+        )
         switchHapticTouch.isChecked = prefs.hapticOnTouch
         switchHapticMultitouch.isChecked = prefs.hapticOnMultitouch
         updateHapticSubControls(prefs.hapticsEnabled)
@@ -183,14 +273,72 @@ class MainActivity : AppCompatActivity() {
             val newMode = when (checkedId) {
                 R.id.btnThemeDark -> TabPadPrefs.THEME_DARK
                 R.id.btnThemeSystem -> TabPadPrefs.THEME_SYSTEM
+                R.id.btnThemeGamer -> TabPadPrefs.THEME_GAMER
                 else -> TabPadPrefs.THEME_OLED
             }
             if (newMode != prefs.themeMode) {
+                val needRecreate = (prefs.themeMode == TabPadPrefs.THEME_SYSTEM) != (newMode == TabPadPrefs.THEME_SYSTEM)
                 prefs.themeMode = newMode
                 tvThemeHint.text = themeHintFor(newMode)
-                sheet.dismiss()
-                recreate()
+                layoutRgb.visibility = if (newMode == TabPadPrefs.THEME_GAMER) View.VISIBLE else View.GONE
+                if (needRecreate) {
+                    sheet.dismiss()
+                    recreate()
+                } else {
+                    touchpadView.resolveThemeColors()
+                }
             }
+        }
+
+        toggleRgbZone.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.rgbZone = if (checkedId == R.id.btnRgbZoneFull) {
+                TabPadPrefs.RGB_ZONE_FULL
+            } else {
+                TabPadPrefs.RGB_ZONE_BORDER
+            }
+            touchpadView.invalidate()
+        }
+
+        toggleRgbEffect.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.rgbEffect = when (checkedId) {
+                R.id.btnRgbBreathing -> TabPadPrefs.RGB_BREATHING
+                R.id.btnRgbReactive -> TabPadPrefs.RGB_REACTIVE
+                R.id.btnRgbStatic -> TabPadPrefs.RGB_STATIC
+                else -> TabPadPrefs.RGB_WAVE
+            }
+            touchpadView.invalidate()
+        }
+
+        toggleRgbSpeed.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.rgbSpeed = when (checkedId) {
+                R.id.btnRgbSpeedSlow -> 0
+                R.id.btnRgbSpeedFast -> 2
+                else -> 1
+            }
+            touchpadView.invalidate()
+        }
+
+        toggleRgbBrightness.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.rgbBrightness = when (checkedId) {
+                R.id.btnRgbBrightLow -> 0
+                R.id.btnRgbBrightHigh -> 2
+                else -> 1
+            }
+            touchpadView.invalidate()
+        }
+
+        switchVolumeEdge.setOnCheckedChangeListener { _, isChecked ->
+            prefs.volumeEdgeEnabled = isChecked
+            touchpadView.invalidate()
+        }
+
+        switchPixelShift.setOnCheckedChangeListener { _, isChecked ->
+            prefs.pixelShiftEnabled = isChecked
+            touchpadView.resolveThemeColors()
         }
 
         switchTouchFeedback.setOnCheckedChangeListener { _, isChecked ->

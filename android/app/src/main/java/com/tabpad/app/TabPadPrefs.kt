@@ -7,14 +7,65 @@ class TabPadPrefs(context: Context) {
         const val THEME_OLED = 0
         const val THEME_DARK = 1
         const val THEME_SYSTEM = 2
+        const val THEME_GAMER = 3
+
+        const val RGB_WAVE = 0
+        const val RGB_BREATHING = 1
+        const val RGB_REACTIVE = 2
+        const val RGB_STATIC = 3
+
+        const val RGB_ZONE_BORDER = 0
+        const val RGB_ZONE_FULL = 1
+
+        val RGB_PALETTE = intArrayOf(
+            0xFF00F0FF.toInt(), // Cyan
+            0xFFA855F7.toInt(), // Purple
+            0xFFFF2A4B.toInt(), // Keychron Red
+            0xFF00FF66.toInt(), // Neon Green
+            0xFFFF6B00.toInt(), // Orange
+            0xFFE2E8F0.toInt()  // Ice White
+        )
     }
 
     private val prefs = context.getSharedPreferences("tabpad_prefs", Context.MODE_PRIVATE)
 
-    // 0 = OLED (#000000 + auto-hide), 1 = No OLED (dark bezel), 2 = System (light/dark + Dynamic Color)
+    // 0 = OLED, 1 = No OLED, 2 = System, 3 = Gamer RGB
     var themeMode: Int
-        get() = prefs.getInt("theme_mode", THEME_OLED).coerceIn(0, 2)
-        set(v) = prefs.edit().putInt("theme_mode", v.coerceIn(0, 2)).apply()
+        get() = prefs.getInt("theme_mode", THEME_OLED).coerceIn(0, 3)
+        set(v) = prefs.edit().putInt("theme_mode", v.coerceIn(0, 3)).apply()
+
+    // 0 = Rainbow Wave, 1 = Breathing, 2 = Reactive Ripple, 3 = Static
+    var rgbEffect: Int
+        get() = prefs.getInt("rgb_effect", RGB_WAVE).coerceIn(0, 3)
+        set(v) = prefs.edit().putInt("rgb_effect", v.coerceIn(0, 3)).apply()
+
+    // 0 = Border only, 1 = Full screen RGB
+    var rgbZone: Int
+        get() = prefs.getInt("rgb_zone", RGB_ZONE_BORDER).coerceIn(0, 1)
+        set(v) = prefs.edit().putInt("rgb_zone", v.coerceIn(0, 1)).apply()
+
+    // 0..5 index in RGB_PALETTE, or 6 = Rainbow cycle
+    var rgbColorIndex: Int
+        get() = prefs.getInt("rgb_color_idx", 0).coerceIn(0, 6)
+        set(v) = prefs.edit().putInt("rgb_color_idx", v.coerceIn(0, 6)).apply()
+
+    // 0 = Slow, 1 = Medium, 2 = Fast
+    var rgbSpeed: Int
+        get() = prefs.getInt("rgb_speed", 1).coerceIn(0, 2)
+        set(v) = prefs.edit().putInt("rgb_speed", v.coerceIn(0, 2)).apply()
+
+    // 0 = Subtle, 1 = Medium, 2 = Bright
+    var rgbBrightness: Int
+        get() = prefs.getInt("rgb_brightness", 1).coerceIn(0, 2)
+        set(v) = prefs.edit().putInt("rgb_brightness", v.coerceIn(0, 2)).apply()
+
+    var pixelShiftEnabled: Boolean
+        get() = prefs.getBoolean("pixel_shift", true)
+        set(v) = prefs.edit().putBoolean("pixel_shift", v).apply()
+
+    var volumeEdgeEnabled: Boolean
+        get() = prefs.getBoolean("volume_edge", true)
+        set(v) = prefs.edit().putBoolean("volume_edge", v).apply()
 
     var tutorialMode: Boolean
         get() = prefs.getBoolean("tutorial_mode", false)

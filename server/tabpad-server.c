@@ -24,6 +24,10 @@
 #define DEFAULT_PORT 6969
 #define PROTO_MAGIC 0x54
 #define PROTO_VERSION 1
+#define PROTO_MEDIA_COUNT 0xFE
+#define MEDIA_VOL_UP 1
+#define MEDIA_VOL_DOWN 2
+#define MEDIA_MUTE 3
 #define MAX_BATCH_EVENTS 96
 
 static volatile sig_atomic_t running = 1;
@@ -71,7 +75,7 @@ static void setup_abs(int fd, uint16_t code, int32_t min_v, int32_t max_v, int32
 static int create_touchpad(void) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) {
-        perror("open /dev/uinput");
+        perror("open /dev/uinput (touchpad)");
         return -1;
     }
 
@@ -116,6 +120,56 @@ static int create_touchpad(void) {
         return -1;
     }
     return fd;
+}
+
+static int create_media_keys(void) {
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) {
+        perror("open /dev/uinput (media)");
+        return -1;
+    }
+
+    ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEUP);
+    ioctl(fd, UI_SET_KEYBIT, KEY_VOLUMEDOWN);
+    ioctl(fd, UI_SET_KEYBIT, KEY_MUTE);
+
+    struct uinput_setup usetup;
+    memset(&usetup, 0, sizeof(usetup));
+    usetup.id.bustype = BUS_USB;
+    usetup.id.vendor = 0x1209;
+    usetup.id.product = 0x7a02;
+    usetup.id.version = 1;
+    snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "TabPad Media Keys");
+
+    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0) {
+        perror("UI_DEV_SETUP media");
+        close(fd);
+        return -1;
+    }
+    if (ioctl(fd, UI_DEV_CREATE) < 0) {
+        perror("UI_DEV_CREATE media");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void emit_media_key(int mfd, uint8_t action) {
+    if (mfd < 0) return;
+    uint16_t key = 0;
+    if (action == MEDIA_VOL_UP) key = KEY_VOLUMEUP;
+    else if (action == MEDIA_VOL_DOWN) key = KEY_VOLUMEDOWN;
+    else if (action == MEDIA_MUTE) key = KEY_MUTE;
+    else return;
+
+    EventBatch b = { .n = 0 };
+    batch_push(&b, EV_KEY, key, 1);
+    batch_push(&b, EV_SYN, SYN_REPORT, 0);
+    batch_push(&b, EV_KEY, key, 0);
+    batch_push(&b, EV_SYN, SYN_REPORT, 0);
+    batch_flush(mfd, &b);
 }
 
 typedef struct {
@@ -164,7 +218,6 @@ static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_
     if (count > MAX_SLOTS) count = MAX_SLOTS;
     EventBatch b = { .n = 0 };
 
-    /* 1. Release slots no longer present */
     for (int s = 0; s < MAX_SLOTS; s++) {
         if (st->slot_id[s] == -1) continue;
         int found = 0;
@@ -183,7 +236,6 @@ static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_
         }
     }
 
-    /* 2. Update/allocate active slots (emit only changed coords) */
     for (uint8_t i = 0; i < count; i++) {
         int32_t pid = ptrs[i].id;
         int32_t x = ptrs[i].x > MAX_X ? MAX_X : ptrs[i].x;
@@ -225,7 +277,6 @@ static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_
         }
     }
 
-    /* 3. Single-touch mirror + finger count tool bits */
     if (count > 0) {
         int32_t x0 = ptrs[0].x > MAX_X ? MAX_X : ptrs[0].x;
         int32_t y0 = ptrs[0].y > MAX_Y ? MAX_Y : ptrs[0].y;
@@ -301,7 +352,8 @@ int main(int argc, char **argv) {
 
     int ufd = create_touchpad();
     if (ufd < 0) return 1;
-    printf("[tabpad] created uinput device: TabPad Multitouch Touchpad (%dx%d @ %d u/mm)\n",
+    int mfd = create_media_keys();
+    printf("[tabpad] created uinput devices: Touchpad (%dx%d @ %d u/mm) + Media Keys\n",
            MAX_X + 1, MAX_Y + 1, RES_UNITS_PER_MM);
 
     pthread_t adb_thr;
@@ -311,6 +363,7 @@ int main(int argc, char **argv) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
         perror("socket");
+        if (mfd >= 0) { ioctl(mfd, UI_DEV_DESTROY); close(mfd); }
         ioctl(ufd, UI_DEV_DESTROY);
         close(ufd);
         return 1;
@@ -327,6 +380,7 @@ int main(int argc, char **argv) {
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
         close(sfd);
+        if (mfd >= 0) { ioctl(mfd, UI_DEV_DESTROY); close(mfd); }
         ioctl(ufd, UI_DEV_DESTROY);
         close(ufd);
         return 1;
@@ -334,12 +388,13 @@ int main(int argc, char **argv) {
     if (listen(sfd, 4) < 0) {
         perror("listen");
         close(sfd);
+        if (mfd >= 0) { ioctl(mfd, UI_DEV_DESTROY); close(mfd); }
         ioctl(ufd, UI_DEV_DESTROY);
         close(ufd);
         return 1;
     }
 
-    printf("[tabpad] listening on 127.0.0.1:%d (low-latency batched uinput)\n", port);
+    printf("[tabpad] listening on 127.0.0.1:%d (low-latency batched uinput + media)\n", port);
     fflush(stdout);
 
     TouchState st;
@@ -376,6 +431,11 @@ int main(int argc, char **argv) {
             }
             uint8_t count = hdr[2];
             uint8_t flags = hdr[3];
+            if (count == PROTO_MEDIA_COUNT) {
+                emit_media_key(mfd, flags);
+                setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
+                continue;
+            }
             uint8_t read_count = count > MAX_SLOTS ? MAX_SLOTS : count;
             if (read_count > 0) {
                 if (read_exact(cfd, ptrs, read_count * sizeof(WirePointer)) <= 0) break;
@@ -397,6 +457,7 @@ disconnect:
     }
 
     close(sfd);
+    if (mfd >= 0) { ioctl(mfd, UI_DEV_DESTROY); close(mfd); }
     ioctl(ufd, UI_DEV_DESTROY);
     close(ufd);
     return 0;
