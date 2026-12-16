@@ -1,3 +1,14 @@
+<p align="center">
+  <img src=".github/banner.svg" width="100%" alt="TabPad: turn an Android tablet into a native Linux multitouch trackpad">
+</p>
+
+<p align="center">
+  <a href="https://raveneibu.github.io/"><img src="https://img.shields.io/badge/SYS--01-Linux_%26_Hardware-4CC9F0?style=flat-square&labelColor=0D1117" alt="SYS-01"></a>
+  <img src="https://img.shields.io/badge/platform-Android_%2B_Linux-2A313C?style=flat-square&labelColor=0D1117" alt="Platform">
+  <img src="https://img.shields.io/badge/stack-Kotlin_%C2%B7_C-2A313C?style=flat-square&labelColor=0D1117" alt="Stack">
+  <img src="https://img.shields.io/github/license/RavenEibu/tabpad?style=flat-square&labelColor=0D1117&color=2A313C" alt="License">
+</p>
+
 # TabPad
 
 Convierte una tablet Android en un **trackpad multitouch nativo de Linux** (plug & play), reconocido directamente por `libinput` y GNOME como `ID_INPUT_TOUCHPAD=1`.
@@ -45,3 +56,7 @@ cd android
 gradle assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+---
+
+Part of **[The Bench by @RavenEibu](https://raveneibu.github.io/)** · Support open-source work via **[Ko-fi](https://ko-fi.com/raveneibu)** (USD) or **[Cafecito](https://cafecito.app/raveneibu)** (AR).
