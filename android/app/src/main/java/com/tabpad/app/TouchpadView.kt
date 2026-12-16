@@ -5,12 +5,10 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.os.Build
@@ -21,7 +19,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.color.MaterialColors
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -44,12 +41,22 @@ class TouchpadView(
         private const val MEDIA_VOL_UP: Byte = 1
         private const val MEDIA_VOL_DOWN: Byte = 2
 
-        private const val HUD_HOLD_MS = 2600L
-        private const val HUD_FADE_MS = 450L
-        private const val PIXEL_SHIFT_INTERVAL_MS = 20000L
+        private const val HUD_HOLD_MS = 2400L
+        private const val HUD_FADE_MS = 500L
+        private const val PIXEL_SHIFT_INTERVAL_MS = 35000L
         private const val VOL_HUD_FADE_MS = 750L
         private const val MAX_RIPPLES = 24
         private const val RIPPLE_DURATION_MS = 520L
+
+        // Imperceptible 1px-per-step closed drift path within [-3px .. +3px]
+        private val SHIFT_X_PATH = floatArrayOf(
+            0f, 1f, 2f, 3f, 3f, 3f, 3f, 2f, 1f, 0f, -1f, -2f,
+            -3f, -3f, -3f, -3f, -2f, -1f, 0f, 1f, 1f, 0f, -1f, -1f
+        )
+        private val SHIFT_Y_PATH = floatArrayOf(
+            0f, 0f, 0f, 0f, 1f, 2f, 3f, 3f, 3f, 3f, 3f, 3f,
+            3f, 2f, 1f, 0f, -1f, -2f, -2f, -2f, -1f, -1f, -1f, 0f
+        )
 
         private val RAINBOW_COLORS = intArrayOf(
             0xFFFF0055.toInt(),
@@ -90,8 +97,8 @@ class TouchpadView(
     private val density = resources.displayMetrics.density
     private val hsvTmp = FloatArray(3)
 
-    // Anti-burn-in pixel shift state
-    private var pixelShiftStep = 0
+    // Imperceptible 1px pixel-shift state (in physical pixels, NOT dp)
+    private var pixelShiftIdx = 0
     private var shiftX = 0f
     private var shiftY = 0f
 
@@ -100,7 +107,7 @@ class TouchpadView(
     private var volumeLastY = 0f
     private var volumeAccumDy = 0f
     private var volumeThumbY = 0f
-    private var volumeLastDir = 0 // +1 up, -1 down
+    private var volumeLastDir = 0
     private var volumeHudUntil = 0L
 
     // Theme colors
@@ -117,10 +124,6 @@ class TouchpadView(
     private val bezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.5f * density
-    }
-
-    private val rgbFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
     }
 
     private val rgbBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -151,6 +154,10 @@ class TouchpadView(
     }
 
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val ledHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
 
@@ -190,7 +197,6 @@ class TouchpadView(
     }
 
     private var rainbowSweepShader: SweepGradient? = null
-    private var rainbowLinearShader: LinearGradient? = null
     private val shaderMatrix = Matrix()
 
     private val bezelRect = RectF()
@@ -224,10 +230,9 @@ class TouchpadView(
     private val pixelShiftRunnable = object : Runnable {
         override fun run() {
             if (prefs.pixelShiftEnabled) {
-                pixelShiftStep++
-                val maxShift = 5f * density
-                shiftX = (sin(pixelShiftStep * 0.73) * maxShift).toFloat()
-                shiftY = (cos(pixelShiftStep * 0.47) * maxShift).toFloat()
+                pixelShiftIdx = (pixelShiftIdx + 1) % SHIFT_X_PATH.size
+                shiftX = SHIFT_X_PATH[pixelShiftIdx]
+                shiftY = SHIFT_Y_PATH[pixelShiftIdx]
                 invalidate()
             } else if (shiftX != 0f || shiftY != 0f) {
                 shiftX = 0f
@@ -309,13 +314,14 @@ class TouchpadView(
                 colMenuDot = Color.parseColor("#CBD5E1")
             }
             TabPadPrefs.THEME_GAMER -> {
+                // Gamer mode interior is ALWAYS pure #000000 OLED black
                 colBg = Color.BLACK
                 colBezel = Color.TRANSPARENT
                 colAccent = currentRgbBaseColor(SystemClock.uptimeMillis())
                 colText = Color.parseColor("#F1F5F9")
                 colSubText = Color.parseColor("#94A3B8")
-                colSurface = Color.parseColor("#161820")
-                colCardBg = Color.parseColor("#E011131A")
+                colSurface = Color.parseColor("#14161D")
+                colCardBg = Color.parseColor("#E0101218")
                 colCardBorder = Color.parseColor("#2A2F3E")
                 colMenuDot = Color.parseColor("#CBD5E1")
             }
@@ -421,7 +427,6 @@ class TouchpadView(
         val top = safeInsetTop + marginPx
         menuHitRect.set(right - targetPx, top, right, top + targetPx)
 
-        // Exit tutorial button centered at top (leaving top-left free for connection pill)
         val exitW = 152f * density
         val exitH = 40f * density
         val exitLeft = (width - exitW) / 2f
@@ -433,10 +438,6 @@ class TouchpadView(
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0) {
             rainbowSweepShader = SweepGradient(w / 2f, h / 2f, RAINBOW_COLORS, null)
-            rainbowLinearShader = LinearGradient(
-                0f, 0f, w.toFloat(), h.toFloat(),
-                RAINBOW_COLORS, null, Shader.TileMode.MIRROR
-            )
         }
     }
 
@@ -458,21 +459,21 @@ class TouchpadView(
         val now = SystemClock.uptimeMillis()
         var needsNextFrame = false
 
-        // 1. Trackpad bezel / Gamer RGB (border-only or full-screen RGB)
+        // 1. Trackpad bezel / Gamer RGB border (Gamer canvas interior is ALWAYS pure #000000)
         if (isGamer) {
             needsNextFrame = drawGamerRgb(canvas, now)
         } else if (!isOled) {
             val pad = 12f * density
             bezelRect.set(
-                safeInsetLeft + pad + shiftX * 0.4f,
-                safeInsetTop + pad + shiftY * 0.4f,
-                width - safeInsetRight - pad + shiftX * 0.4f,
-                height - safeInsetBottom - pad + shiftY * 0.4f
+                safeInsetLeft + pad + shiftX,
+                safeInsetTop + pad + shiftY,
+                width - safeInsetRight - pad + shiftX,
+                height - safeInsetBottom - pad + shiftY
             )
             canvas.drawRoundRect(bezelRect, 22f * density, 22f * density, bezelPaint)
         }
 
-        // 2. Subtle left-edge volume strip indicator (fades in OLED, subtle in non-OLED, glows while dragging)
+        // 2. Left-edge volume strip
         if (prefs.volumeEdgeEnabled) {
             drawLeftVolumeStrip(canvas, now, isOled, isGamer, inTutorial)
         }
@@ -509,47 +510,10 @@ class TouchpadView(
             drawTutorialOverlay(canvas)
         }
 
-        // 5. Connection status pill on the TOP-LEFT (with OLED pixel shift)
-        val effectiveHudAlpha = when {
-            inTutorial -> 1f
-            isOled -> hudAlpha
-            else -> maxOf(hudAlpha, 0.85f)
-        }
-        if (effectiveHudAlpha > 0.01f) {
-            val label = if (inTutorial && activeCount > 0) {
-                "$activeCount ${if (activeCount == 1) "dedo" else "dedos"}"
-            } else if (isConnected) {
-                "USB · Conectado"
-            } else {
-                "Esperando PC..."
-            }
-            val textW = textPaint.measureText(label)
-            val pillH = 34f * density
-            val pillW = textW + 42f * density
-            val pillLeft = safeInsetLeft + 18f * density + shiftX
-            val pillTop = safeInsetTop + 18f * density + shiftY
-            pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+        // 5. TOP-LEFT connection status: full pill fades away leaving ONLY the hardware LED dot
+        drawTopLeftStatusLed(canvas, isOled, inTutorial)
 
-            statusBgPaint.color = colSurface
-            statusBgPaint.alpha = (effectiveHudAlpha * 225).roundToInt()
-            canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, statusBgPaint)
-
-            dotPaint.color = when {
-                inTutorial && activeCount > 0 -> colAccent
-                isConnected -> Color.parseColor("#22C55E")
-                else -> Color.parseColor("#F59E0B")
-            }
-            dotPaint.alpha = (effectiveHudAlpha * 255).roundToInt()
-            canvas.drawCircle(pillLeft + 15f * density, pillTop + pillH / 2f, 4.2f * density, dotPaint)
-
-            textPaint.color = colText
-            textPaint.alpha = (effectiveHudAlpha * 245).roundToInt()
-            val fm = textPaint.fontMetrics
-            val textY = pillTop + pillH / 2f - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(label, pillLeft + 27f * density, textY, textPaint)
-        }
-
-        // 6. Menu icon (···) on TOP-RIGHT (with OLED pixel shift)
+        // 6. TOP-RIGHT menu icon (···) with imperceptible 1px pixel-shift
         val iconAlpha = when {
             inTutorial -> 0.8f
             isOled -> hudAlpha * 0.48f
@@ -572,6 +536,59 @@ class TouchpadView(
         }
     }
 
+    private fun drawTopLeftStatusLed(canvas: Canvas, isOled: Boolean, inTutorial: Boolean) {
+        val pillH = 34f * density
+        val pillLeft = safeInsetLeft + 18f * density + shiftX
+        val pillTop = safeInsetTop + 18f * density + shiftY
+        val ledCx = pillLeft + 15f * density
+        val ledCy = pillTop + pillH / 2f
+
+        val ledColor = when {
+            inTutorial && activeCount > 0 -> colAccent
+            isConnected -> Color.parseColor("#22C55E")
+            else -> Color.parseColor("#F59E0B")
+        }
+
+        // Full text pill fades out after 2.4s (stays visible during Tutorial mode)
+        val pillAlpha = if (inTutorial) 1f else hudAlpha
+        if (pillAlpha > 0.01f) {
+            val label = if (inTutorial && activeCount > 0) {
+                "$activeCount ${if (activeCount == 1) "dedo" else "dedos"}"
+            } else if (isConnected) {
+                "USB · Conectado"
+            } else {
+                "Esperando PC..."
+            }
+            val textW = textPaint.measureText(label)
+            val pillW = textW + 42f * density
+            pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+
+            statusBgPaint.color = colSurface
+            statusBgPaint.alpha = (pillAlpha * 225).roundToInt()
+            canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, statusBgPaint)
+
+            textPaint.color = colText
+            textPaint.alpha = (pillAlpha * 245).roundToInt()
+            val fm = textPaint.fontMetrics
+            val textY = ledCy - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(label, pillLeft + 27f * density, textY, textPaint)
+        }
+
+        // Hardware-like LED status dot remains visible cleanly (dimmer in OLED to protect pixels + 1px pixel-shift)
+        val ledAlpha = when {
+            pillAlpha > 0.2f -> 1f
+            isOled -> if (isConnected) 0.42f else 0.72f
+            else -> if (isConnected) 0.78f else 0.92f
+        }
+        ledHaloPaint.color = ledColor
+        ledHaloPaint.alpha = (ledAlpha * 68).roundToInt()
+        canvas.drawCircle(ledCx, ledCy, 8.5f * density, ledHaloPaint)
+
+        dotPaint.color = ledColor
+        dotPaint.alpha = (ledAlpha * 255).roundToInt()
+        canvas.drawCircle(ledCx, ledCy, 4f * density, dotPaint)
+    }
+
     private fun drawLeftVolumeStrip(
         canvas: Canvas,
         now: Long,
@@ -589,9 +606,9 @@ class TouchpadView(
         if (alpha <= 0.01f) return
 
         val trackW = (if (active) 6f else 3f) * density
-        val trackX = safeInsetLeft + 18f * density + shiftX * 0.5f
-        val trackTop = height * 0.26f + shiftY * 0.5f
-        val trackBottom = height * 0.74f + shiftY * 0.5f
+        val trackX = safeInsetLeft + 18f * density + shiftX
+        val trackTop = height * 0.26f + shiftY
+        val trackBottom = height * 0.74f + shiftY
         volBarRect.set(trackX, trackTop, trackX + trackW, trackBottom)
 
         volTrackPaint.color = if (isGamer) colMenuDot else colSubText
@@ -608,7 +625,6 @@ class TouchpadView(
             tmpRect.set(trackX - 1f * density, thumbCy - thumbH / 2f, trackX + trackW + 1f * density, thumbCy + thumbH / 2f)
             canvas.drawRoundRect(tmpRect, trackW, trackW, volAccentPaint)
 
-            // Crisp floating "VOL +" / "VOL −" badge beside the left slider
             val volLabel = if (volumeLastDir >= 0) "VOL +" else "VOL −"
             val tw = textPaint.measureText(volLabel)
             val bW = tw + 24f * density
@@ -631,33 +647,21 @@ class TouchpadView(
 
     private fun drawGamerRgb(canvas: Canvas, now: Long): Boolean {
         val effect = prefs.rgbEffect
-        val isFull = prefs.rgbZone == TabPadPrefs.RGB_ZONE_FULL
         val speed = rgbSpeedMultiplier()
         val bright = rgbBrightnessMultiplier()
-        val pad = (if (isFull) 4f else 10f) * density
+        val pad = 10f * density
         val radius = 22f * density
         bezelRect.set(
-            safeInsetLeft + pad + shiftX * 0.4f,
-            safeInsetTop + pad + shiftY * 0.4f,
-            width - safeInsetRight - pad + shiftX * 0.4f,
-            height - safeInsetBottom - pad + shiftY * 0.4f
+            safeInsetLeft + pad + shiftX,
+            safeInsetTop + pad + shiftY,
+            width - safeInsetRight - pad + shiftX,
+            height - safeInsetBottom - pad + shiftY
         )
 
         var keepAnimating = false
 
         when (effect) {
             TabPadPrefs.RGB_WAVE -> {
-                if (isFull) {
-                    val lin = rainbowLinearShader
-                    if (lin != null) {
-                        val shift = (now * 0.25f * speed) % (width * 2f).coerceAtLeast(1f)
-                        shaderMatrix.setTranslate(shift, shift * 0.4f)
-                        lin.setLocalMatrix(shaderMatrix)
-                        rgbFillPaint.shader = lin
-                        rgbFillPaint.alpha = (130 * bright).roundToInt().coerceIn(0, 255)
-                        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), rgbFillPaint)
-                    }
-                }
                 val sweep = rainbowSweepShader
                 if (sweep != null) {
                     val angle = (now * 0.075f * speed) % 360f
@@ -671,41 +675,22 @@ class TouchpadView(
                 val phase = (sin((now * 0.0022 * speed) * PI).toFloat() + 1f) * 0.5f
                 val pulse = 0.16f + 0.84f * phase
                 val c = currentRgbBaseColor(now)
-                if (isFull) {
-                    rgbFillPaint.shader = null
-                    rgbFillPaint.color = c
-                    rgbFillPaint.alpha = (115 * bright * pulse).roundToInt().coerceIn(0, 255)
-                    canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), rgbFillPaint)
-                }
                 drawLayeredPerimeter(canvas, radius, null, c, bright * pulse)
                 keepAnimating = true
             }
             TabPadPrefs.RGB_STATIC -> {
                 val c = currentRgbBaseColor(now)
-                if (isFull) {
-                    rgbFillPaint.shader = null
-                    rgbFillPaint.color = c
-                    rgbFillPaint.alpha = (95 * bright).roundToInt().coerceIn(0, 255)
-                    canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), rgbFillPaint)
-                }
                 drawLayeredPerimeter(canvas, radius, null, c, bright)
                 if (prefs.rgbColorIndex == 6) keepAnimating = true
             }
             TabPadPrefs.RGB_REACTIVE -> {
                 if (activeCount > 0) {
                     val c = currentRgbBaseColor(now)
-                    if (isFull) {
-                        rgbFillPaint.shader = null
-                        rgbFillPaint.color = c
-                        rgbFillPaint.alpha = (70 * bright).roundToInt().coerceIn(0, 255)
-                        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), rgbFillPaint)
-                    }
                     drawLayeredPerimeter(canvas, radius, null, c, bright * 0.7f)
                 }
             }
         }
 
-        // Expanding touch ripples
         val maxR = (if (effect == TabPadPrefs.RGB_REACTIVE) 115f else 72f) * density
         for (i in 0 until MAX_RIPPLES) {
             val t0 = rippleStart[i]
@@ -758,7 +743,6 @@ class TouchpadView(
     }
 
     private fun drawTutorialOverlay(canvas: Canvas) {
-        // Top-center Exit Tutorial pill button
         cardBgPaint.color = colSurface
         cardBgPaint.alpha = 235
         cardBorderPaint.color = colCardBorder
@@ -775,7 +759,6 @@ class TouchpadView(
         val exitY = exitTutRect.centerY() - (fmExit.ascent + fmExit.descent) / 2f
         canvas.drawText(exitLabel, exitTutRect.centerX() - exitTw / 2f, exitY, textPaint)
 
-        // 4 live-highlighted gesture cards at the bottom
         val marginH = 22f * density + safeInsetLeft
         val gap = 12f * density
         val availW = (width - marginH * 2f).coerceAtLeast(200f)
@@ -814,12 +797,10 @@ class TouchpadView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
 
-        // Disable Android VSYNC touch buffering for minimum possible input latency
         if (action == MotionEvent.ACTION_DOWN) {
             requestUnbufferedDispatch(event)
         }
 
-        // 1. Single-finger tap on Exit Tutorial button
         if (prefs.tutorialMode) {
             if (action == MotionEvent.ACTION_DOWN && event.pointerCount == 1 &&
                 exitTutRect.contains(event.x, event.y)
@@ -843,7 +824,6 @@ class TouchpadView(
             }
         }
 
-        // 2. Single-finger tap inside top-right menu zone opens M3 Side Sheet
         if (action == MotionEvent.ACTION_DOWN && event.pointerCount == 1 &&
             menuHitRect.contains(event.x, event.y)
         ) {
@@ -866,7 +846,6 @@ class TouchpadView(
             menuTouchDown = false
         }
 
-        // 3. Left-edge vertical volume slider gesture (single finger on left 46dp strip)
         if (prefs.volumeEdgeEnabled) {
             val leftStripMaxX = safeInsetLeft + 46f * density
             val topGuardY = safeInsetTop + 64f * density
@@ -886,7 +865,6 @@ class TouchpadView(
 
             if (volumeDragging) {
                 if (action == MotionEvent.ACTION_POINTER_DOWN) {
-                    // 2nd finger landed: exit volume mode cleanly into normal multitouch
                     volumeDragging = false
                 } else if (action == MotionEvent.ACTION_MOVE && event.pointerCount == 1) {
                     val dy = event.y - volumeLastY
@@ -916,7 +894,6 @@ class TouchpadView(
             }
         }
 
-        // 4. Configurable haptic feedback for normal touchpad use
         when (action) {
             MotionEvent.ACTION_DOWN -> haptics.onSingleTouch(this)
             MotionEvent.ACTION_POINTER_DOWN -> haptics.onMultitouchFingerAdded(this)

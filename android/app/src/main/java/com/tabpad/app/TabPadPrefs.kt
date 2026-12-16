@@ -14,9 +14,6 @@ class TabPadPrefs(context: Context) {
         const val RGB_REACTIVE = 2
         const val RGB_STATIC = 3
 
-        const val RGB_ZONE_BORDER = 0
-        const val RGB_ZONE_FULL = 1
-
         val RGB_PALETTE = intArrayOf(
             0xFF00F0FF.toInt(), // Cyan
             0xFFA855F7.toInt(), // Purple
@@ -29,7 +26,7 @@ class TabPadPrefs(context: Context) {
 
     private val prefs = context.getSharedPreferences("tabpad_prefs", Context.MODE_PRIVATE)
 
-    // 0 = OLED, 1 = No OLED, 2 = System, 3 = Gamer RGB
+    // 0 = OLED, 1 = No OLED, 2 = System, 3 = Gamer RGB (pure black #000000 + RGB border/ripples)
     var themeMode: Int
         get() = prefs.getInt("theme_mode", THEME_OLED).coerceIn(0, 3)
         set(v) = prefs.edit().putInt("theme_mode", v.coerceIn(0, 3)).apply()
@@ -38,11 +35,6 @@ class TabPadPrefs(context: Context) {
     var rgbEffect: Int
         get() = prefs.getInt("rgb_effect", RGB_WAVE).coerceIn(0, 3)
         set(v) = prefs.edit().putInt("rgb_effect", v.coerceIn(0, 3)).apply()
-
-    // 0 = Border only, 1 = Full screen RGB
-    var rgbZone: Int
-        get() = prefs.getInt("rgb_zone", RGB_ZONE_BORDER).coerceIn(0, 1)
-        set(v) = prefs.edit().putInt("rgb_zone", v.coerceIn(0, 1)).apply()
 
     // 0..5 index in RGB_PALETTE, or 6 = Rainbow cycle
     var rgbColorIndex: Int

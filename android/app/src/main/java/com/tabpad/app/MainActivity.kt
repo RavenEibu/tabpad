@@ -99,7 +99,7 @@ class MainActivity : AppCompatActivity() {
     private fun themeHintFor(mode: Int): String = when (mode) {
         TabPadPrefs.THEME_OLED -> "Negro puro #000000 con auto-ocultado y pixel-shift anti burn-in."
         TabPadPrefs.THEME_DARK -> "Superficie oscura con borde sutil y botón ··· visible."
-        TabPadPrefs.THEME_GAMER -> "RGB estilo Keychron: elegí solo borde o pantalla completa."
+        TabPadPrefs.THEME_GAMER -> "Fondo negro puro #000000 con borde RGB y ondas reactivas estilo Keychron."
         else -> "Sigue el tema claro/oscuro y Material You de la tablet."
     }
 
@@ -117,7 +117,6 @@ class MainActivity : AppCompatActivity() {
         val toggleTheme = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleThemeMode)
         val tvThemeHint = view.findViewById<TextView>(R.id.tvThemeHint)
         val layoutRgb = view.findViewById<LinearLayout>(R.id.layoutRgbControls)
-        val toggleRgbZone = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbZone)
         val toggleRgbEffect = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbEffect)
         val layoutSwatches = view.findViewById<LinearLayout>(R.id.layoutRgbSwatches)
         val toggleRgbSpeed = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbSpeed)
@@ -159,9 +158,6 @@ class MainActivity : AppCompatActivity() {
         tvThemeHint.text = themeHintFor(prefs.themeMode)
         layoutRgb.visibility = if (prefs.themeMode == TabPadPrefs.THEME_GAMER) View.VISIBLE else View.GONE
 
-        toggleRgbZone.check(
-            if (prefs.rgbZone == TabPadPrefs.RGB_ZONE_FULL) R.id.btnRgbZoneFull else R.id.btnRgbZoneBorder
-        )
         toggleRgbEffect.check(
             when (prefs.rgbEffect) {
                 TabPadPrefs.RGB_BREATHING -> R.id.btnRgbBreathing
@@ -288,16 +284,6 @@ class MainActivity : AppCompatActivity() {
                     touchpadView.resolveThemeColors()
                 }
             }
-        }
-
-        toggleRgbZone.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            prefs.rgbZone = if (checkedId == R.id.btnRgbZoneFull) {
-                TabPadPrefs.RGB_ZONE_FULL
-            } else {
-                TabPadPrefs.RGB_ZONE_BORDER
-            }
-            touchpadView.invalidate()
         }
 
         toggleRgbEffect.addOnButtonCheckedListener { _, checkedId, isChecked ->

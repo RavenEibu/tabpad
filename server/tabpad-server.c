@@ -25,6 +25,7 @@
 #define PROTO_MAGIC 0x54
 #define PROTO_VERSION 1
 #define PROTO_MEDIA_COUNT 0xFE
+#define PROTO_PING_COUNT 0xFF
 #define MEDIA_VOL_UP 1
 #define MEDIA_VOL_DOWN 2
 #define MEDIA_MUTE 3
@@ -431,6 +432,13 @@ int main(int argc, char **argv) {
             }
             uint8_t count = hdr[2];
             uint8_t flags = hdr[3];
+            if (count == PROTO_PING_COUNT) {
+                uint8_t pong = PROTO_MAGIC;
+                ssize_t unused = send(cfd, &pong, 1, MSG_NOSIGNAL);
+                (void)unused;
+                setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
+                continue;
+            }
             if (count == PROTO_MEDIA_COUNT) {
                 emit_media_key(mfd, flags);
                 setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
