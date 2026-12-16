@@ -11,7 +11,7 @@ class FrameTransport(
     private val port: Int = 6969,
     private val onConnectionChanged: (Boolean) -> Unit,
     private val onOpenRgbSync: (mode: Int, r: Int, g: Int, b: Int) -> Unit
-) {
+) : TouchpadTransport {
     companion object {
         const val MAX_PACKET_SIZE = 4 + 10 * 8 // 84 bytes
         private const val EVENT_RING_CAPACITY = 32
@@ -20,6 +20,7 @@ class FrameTransport(
         private const val MAGIC: Byte = 0x54
         private const val RGB_SYNC_MAGIC: Int = 0x55
         private const val VERSION: Byte = 1
+        private const val MEDIA_COUNT: Byte = 0xFE.toByte()
         private const val PING_COUNT: Byte = 0xFF.toByte()
 
         const val ORGB_OFF = 0
@@ -41,18 +42,55 @@ class FrameTransport(
     private var moveLen = 0
     private var hasPendingMove = false
 
+    private val encodeBuf = ByteArray(MAX_PACKET_SIZE)
+    private val mediaBuf = byteArrayOf(MAGIC, VERSION, MEDIA_COUNT, 0)
     private val txBuf = ByteArray(MAX_PACKET_SIZE)
     private val pingPacket = byteArrayOf(MAGIC, VERSION, PING_COUNT, 0)
 
-    @Volatile
-    private var running = false
-    @Volatile
-    private var forceReconnect = false
-    @Volatile
-    private var activeSocket: Socket? = null
+    @Volatile private var running = false
+    @Volatile private var connected = false
+    @Volatile private var forceReconnect = false
+    @Volatile private var activeSocket: Socket? = null
     private var workerThread: Thread? = null
 
-    fun enqueue(src: ByteArray, len: Int, isMoveOnly: Boolean) {
+    override fun sendTouchFrame(
+        count: Int,
+        ids: IntArray,
+        xs: IntArray,
+        ys: IntArray,
+        isMoveOnly: Boolean
+    ) {
+        val c = count.coerceIn(0, 10)
+        encodeBuf[0] = MAGIC
+        encodeBuf[1] = VERSION
+        encodeBuf[2] = c.toByte()
+        encodeBuf[3] = 0
+        var offset = 4
+        for (i in 0 until c) {
+            val pid = ids[i]
+            val ix = xs[i]
+            val iy = ys[i]
+            encodeBuf[offset] = (pid and 0xFF).toByte()
+            encodeBuf[offset + 1] = ((pid ushr 8) and 0xFF).toByte()
+            encodeBuf[offset + 2] = ((pid ushr 16) and 0xFF).toByte()
+            encodeBuf[offset + 3] = ((pid ushr 24) and 0xFF).toByte()
+            encodeBuf[offset + 4] = (ix and 0xFF).toByte()
+            encodeBuf[offset + 5] = ((ix ushr 8) and 0xFF).toByte()
+            encodeBuf[offset + 6] = (iy and 0xFF).toByte()
+            encodeBuf[offset + 7] = ((iy ushr 8) and 0xFF).toByte()
+            offset += 8
+        }
+        enqueue(encodeBuf, offset, isMoveOnly)
+    }
+
+    override fun sendMediaAction(action: Int) {
+        mediaBuf[3] = action.toByte()
+        enqueue(mediaBuf, 4, isMoveOnly = false)
+    }
+
+    override fun statusLabel(): String = if (connected) "USB · Conectado" else "USB · Esperando PC..."
+
+    private fun enqueue(src: ByteArray, len: Int, isMoveOnly: Boolean) {
         synchronized(lock) {
             if (isMoveOnly) {
                 System.arraycopy(src, 0, moveBuf, 0, len)
@@ -79,7 +117,7 @@ class FrameTransport(
         }
     }
 
-    fun start() {
+    override fun start() {
         if (running) return
         running = true
         workerThread = Thread({
@@ -94,7 +132,7 @@ class FrameTransport(
         }
     }
 
-    fun reconnect() {
+    override fun reconnect() {
         forceReconnect = true
         try {
             activeSocket?.close()
@@ -103,7 +141,7 @@ class FrameTransport(
         synchronized(lock) { lock.notifyAll() }
     }
 
-    fun stop() {
+    override fun stop() {
         running = false
         try {
             activeSocket?.close()
@@ -112,6 +150,7 @@ class FrameTransport(
         synchronized(lock) { lock.notifyAll() }
         workerThread?.interrupt()
         workerThread = null
+        connected = false
         onConnectionChanged(false)
     }
 
@@ -162,6 +201,7 @@ class FrameTransport(
                 }
 
                 clearBuffers()
+                connected = true
                 onConnectionChanged(true)
 
                 val sockRef = socket
@@ -182,10 +222,7 @@ class FrameTransport(
                         }
                     } catch (_: Exception) {
                     } finally {
-                        try {
-                            sockRef.close()
-                        } catch (_: Exception) {
-                        }
+                        try { sockRef.close() } catch (_: Exception) {}
                         synchronized(lock) { lock.notifyAll() }
                     }
                 }, "tabpad-usb-rx").apply {
@@ -232,6 +269,7 @@ class FrameTransport(
             } catch (_: InterruptedException) {
                 break
             } catch (_: Exception) {
+                connected = false
                 onConnectionChanged(false)
                 try {
                     Thread.sleep(450)
@@ -240,11 +278,9 @@ class FrameTransport(
                 }
             } finally {
                 activeSocket = null
+                connected = false
                 onConnectionChanged(false)
-                try {
-                    socket?.close()
-                } catch (_: Exception) {
-                }
+                try { socket?.close() } catch (_: Exception) {}
                 rxThread?.interrupt()
             }
         }

@@ -4,6 +4,9 @@ import android.content.Context
 
 class TabPadPrefs(context: Context) {
     companion object {
+        const val CONN_BLUETOOTH = 0
+        const val CONN_USB = 1
+
         const val THEME_OLED = 0
         const val THEME_DARK = 1
         const val THEME_SYSTEM = 2
@@ -28,6 +31,14 @@ class TabPadPrefs(context: Context) {
     }
 
     private val prefs = context.getSharedPreferences("tabpad_prefs", Context.MODE_PRIVATE)
+
+    var connectionMode: Int
+        get() = prefs.getInt("connection_mode", CONN_BLUETOOTH).coerceIn(0, 1)
+        set(v) = prefs.edit().putInt("connection_mode", v.coerceIn(0, 1)).apply()
+
+    var lastBtAddress: String?
+        get() = prefs.getString("last_bt_address", null)
+        set(v) = prefs.edit().putString("last_bt_address", v).apply()
 
     var themeMode: Int
         get() = prefs.getInt("theme_mode", THEME_OLED).coerceIn(0, 3)
@@ -57,12 +68,10 @@ class TabPadPrefs(context: Context) {
         get() = prefs.getBoolean("palm_rejection", true)
         set(v) = prefs.edit().putBoolean("palm_rejection", v).apply()
 
-    // 0 = Low (58dp), 1 = Med (44dp), 2 = Strict (32dp)
     var palmSensitivity: Int
         get() = prefs.getInt("palm_sensitivity", 1).coerceIn(0, 2)
         set(v) = prefs.edit().putInt("palm_sensitivity", v.coerceIn(0, 2)).apply()
 
-    // 0 = Off, 1 = Small (28dp), 2 = Large (52dp)
     var bottomDeadZone: Int
         get() = prefs.getInt("bottom_deadzone", 0).coerceIn(0, 2)
         set(v) = prefs.edit().putInt("bottom_deadzone", v.coerceIn(0, 2)).apply()

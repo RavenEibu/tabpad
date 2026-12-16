@@ -1,29 +1,45 @@
 package com.tabpad.app
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.color.DynamicColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.sidesheet.SideSheetDialog
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val REQ_BT_PERMS = 1001
+    }
+
     private lateinit var prefs: TabPadPrefs
     private lateinit var haptics: HapticEngine
-    private lateinit var transport: FrameTransport
+    private lateinit var usbTransport: FrameTransport
+    private lateinit var btTransport: BluetoothHidTransport
+    private lateinit var activeTransport: TouchpadTransport
     private lateinit var touchpadView: TouchpadView
 
     @Volatile private var lastOpenRgbMode: Int = FrameTransport.ORGB_UNAVAIL
@@ -40,10 +56,10 @@ class MainActivity : AppCompatActivity() {
         haptics = HapticEngine(this, prefs)
         applyKeepScreenOn()
 
-        transport = FrameTransport(
+        usbTransport = FrameTransport(
             port = 6969,
             onConnectionChanged = { connected ->
-                if (::touchpadView.isInitialized) {
+                if (prefs.connectionMode == TabPadPrefs.CONN_USB && ::touchpadView.isInitialized) {
                     touchpadView.isConnected = connected
                 }
             },
@@ -58,11 +74,23 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        btTransport = BluetoothHidTransport(
+            context = this,
+            prefs = prefs,
+            onConnectionChanged = { connected, _ ->
+                if (prefs.connectionMode == TabPadPrefs.CONN_BLUETOOTH && ::touchpadView.isInitialized) {
+                    touchpadView.isConnected = connected
+                }
+            }
+        )
+
+        activeTransport = if (prefs.connectionMode == TabPadPrefs.CONN_USB) usbTransport else btTransport
+
         touchpadView = TouchpadView(
             context = this,
             prefs = prefs,
             haptics = haptics,
-            transport = transport,
+            transportProvider = { activeTransport },
             onMenuClick = { showSideSheetMenu() },
             onExitTutorial = {
                 prefs.tutorialMode = false
@@ -76,12 +104,18 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
-        transport.start()
+        startActiveTransport()
     }
 
     override fun onPause() {
-        transport.stop()
+        activeTransport.stop()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        btTransport.shutdown()
+        usbTransport.stop()
+        super.onDestroy()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -89,6 +123,107 @@ class MainActivity : AppCompatActivity() {
         if (::touchpadView.isInitialized) {
             touchpadView.resolveThemeColors()
             hideSystemBars()
+        }
+    }
+
+    private fun hasBluetoothPerms(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestBluetoothPerms() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_ADVERTISE
+                ),
+                REQ_BT_PERMS
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_BT_PERMS && hasBluetoothPerms()) {
+            if (prefs.connectionMode == TabPadPrefs.CONN_BLUETOOTH) {
+                btTransport.start()
+                touchpadView.flashHud()
+            }
+        }
+    }
+
+    private fun startActiveTransport() {
+        if (prefs.connectionMode == TabPadPrefs.CONN_BLUETOOTH) {
+            activeTransport = btTransport
+            if (!btTransport.isSupported()) {
+                Toast.makeText(this, "Bluetooth HID requiere Android 9+", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (!hasBluetoothPerms()) {
+                requestBluetoothPerms()
+                return
+            }
+            btTransport.start()
+        } else {
+            activeTransport = usbTransport
+            usbTransport.start()
+        }
+    }
+
+    private fun switchConnectionMode(newMode: Int) {
+        if (newMode == prefs.connectionMode) return
+        activeTransport.stop()
+        touchpadView.isConnected = false
+        prefs.connectionMode = newMode
+        startActiveTransport()
+        touchpadView.flashHud()
+    }
+
+    private fun showBondedDevicesDialog() {
+        if (!hasBluetoothPerms()) {
+            requestBluetoothPerms()
+            return
+        }
+        val devices = btTransport.bondedDevices()
+        if (devices.isEmpty()) {
+            Toast.makeText(
+                this,
+                "No hay PCs emparejadas. Tocá \"Emparejar PC\" y conectá desde tu computadora.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val labels = devices.map { "${it.first}\n${it.second}" }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Elegir PC Bluetooth")
+            .setItems(labels) { _, which ->
+                btTransport.connectToAddress(devices[which].second)
+                touchpadView.flashHud()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestBtDiscoverable() {
+        if (!hasBluetoothPerms()) {
+            requestBluetoothPerms()
+            return
+        }
+        try {
+            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Activá Bluetooth en los ajustes de la tablet", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -123,7 +258,7 @@ class MainActivity : AppCompatActivity() {
         FrameTransport.ORGB_BREATHING -> "OpenRGB conectado · Pulso #${String.format("%06X", 0xFFFFFF and lastOpenRgbColor)}"
         FrameTransport.ORGB_STATIC -> "OpenRGB conectado · Fijo #${String.format("%06X", 0xFFFFFF and lastOpenRgbColor)}"
         FrameTransport.ORGB_OFF -> "OpenRGB conectado · Perfil apagado"
-        else -> "OpenRGB SDK (:6742): no detectado (iniciá openrgb --server)"
+        else -> "OpenRGB SDK (:6742): disponible en modo USB (iniciá openrgb --server)"
     }
 
     private fun showSideSheetMenu() {
@@ -135,6 +270,10 @@ class MainActivity : AppCompatActivity() {
         val tvStatus = view.findViewById<TextView>(R.id.tvConnectionStatus)
         val btnClose = view.findViewById<MaterialButton>(R.id.btnCloseSheet)
         val btnReconnect = view.findViewById<MaterialButton>(R.id.btnReconnect)
+        val toggleConn = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleConnectionMode)
+        val layoutBt = view.findViewById<LinearLayout>(R.id.layoutBtControls)
+        val btnBtPick = view.findViewById<MaterialButton>(R.id.btnBtPickHost)
+        val btnBtDiscoverable = view.findViewById<MaterialButton>(R.id.btnBtDiscoverable)
         val btnTutorial = view.findViewById<MaterialButton>(R.id.btnTutorialMode)
 
         val toggleTheme = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleThemeMode)
@@ -164,9 +303,17 @@ class MainActivity : AppCompatActivity() {
         val switchHapticTouch = view.findViewById<MaterialSwitch>(R.id.switchHapticTouch)
         val switchHapticMultitouch = view.findViewById<MaterialSwitch>(R.id.switchHapticMultitouch)
 
-        val connected = touchpadView.isConnected
-        statusDot.setBackgroundColor(if (connected) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B"))
-        tvStatus.text = if (connected) "USB · Conectado" else "Esperando PC..."
+        fun refreshConnStatusUi() {
+            val connected = touchpadView.isConnected
+            statusDot.setBackgroundColor(if (connected) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B"))
+            tvStatus.text = activeTransport.statusLabel()
+            layoutBt.visibility = if (prefs.connectionMode == TabPadPrefs.CONN_BLUETOOTH) View.VISIBLE else View.GONE
+        }
+
+        toggleConn.check(
+            if (prefs.connectionMode == TabPadPrefs.CONN_USB) R.id.btnConnUsb else R.id.btnConnBluetooth
+        )
+        refreshConnStatusUi()
 
         btnTutorial.text = if (prefs.tutorialMode) "Salir del modo tutorial" else "Abrir modo tutorial de gestos"
         if (!haptics.hasVibrator) tvNoVib.visibility = View.VISIBLE
@@ -291,10 +438,27 @@ class MainActivity : AppCompatActivity() {
 
         btnClose.setOnClickListener { sheet.dismiss() }
         btnReconnect.setOnClickListener {
-            transport.reconnect()
+            activeTransport.reconnect()
             touchpadView.flashHud()
             sheet.dismiss()
         }
+
+        toggleConn.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val mode = if (checkedId == R.id.btnConnUsb) TabPadPrefs.CONN_USB else TabPadPrefs.CONN_BLUETOOTH
+            switchConnectionMode(mode)
+            refreshConnStatusUi()
+        }
+
+        btnBtPick.setOnClickListener {
+            sheet.dismiss()
+            showBondedDevicesDialog()
+        }
+        btnBtDiscoverable.setOnClickListener {
+            sheet.dismiss()
+            requestBtDiscoverable()
+        }
+
         btnTutorial.setOnClickListener {
             prefs.tutorialMode = !prefs.tutorialMode
             touchpadView.flashHud()
@@ -343,7 +507,7 @@ class MainActivity : AppCompatActivity() {
 
         toggleRgbSpeed.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            prefs.rgbSpeed = when (checkedId) { 0, R.id.btnRgbSpeedSlow -> 0; R.id.btnRgbSpeedFast -> 2; else -> 1 }
+            prefs.rgbSpeed = when (checkedId) { R.id.btnRgbSpeedSlow -> 0; R.id.btnRgbSpeedFast -> 2; else -> 1 }
             touchpadView.invalidate()
         }
 

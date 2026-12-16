@@ -27,7 +27,7 @@ class TouchpadView(
     context: Context,
     private val prefs: TabPadPrefs,
     private val haptics: HapticEngine,
-    private val transport: FrameTransport,
+    private val transportProvider: () -> TouchpadTransport,
     private val onMenuClick: () -> Unit,
     private val onExitTutorial: () -> Unit
 ) : View(context) {
@@ -82,8 +82,9 @@ class TouchpadView(
     )
 
     // Pre-allocated hot-path arrays (zero allocations per touch event)
-    private val packetBuf = ByteArray(FrameTransport.MAX_PACKET_SIZE)
-    private val mediaBuf = ByteArray(4)
+    private val activeIds = IntArray(MAX_POINTERS)
+    private val activeScaledX = IntArray(MAX_POINTERS)
+    private val activeScaledY = IntArray(MAX_POINTERS)
     private val activeX = FloatArray(MAX_POINTERS)
     private val activeY = FloatArray(MAX_POINTERS)
     private var activeCount = 0
@@ -271,9 +272,6 @@ class TouchpadView(
     init {
         isFocusable = true
         isFocusableInTouchMode = true
-        mediaBuf[0] = MAGIC
-        mediaBuf[1] = VERSION
-        mediaBuf[2] = MEDIA_COUNT
         resolveThemeColors()
 
         ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
@@ -441,8 +439,7 @@ class TouchpadView(
     }
 
     private fun sendMediaAction(action: Byte, badge: String) {
-        mediaBuf[3] = action
-        transport.enqueue(mediaBuf, 4, isMoveOnly = false)
+        transportProvider().sendMediaAction(action.toInt() and 0xFF)
         haptics.onSingleTouch(this)
         volumeBadgeText = badge
         volumeHudUntil = SystemClock.uptimeMillis() + VOL_HUD_FADE_MS
@@ -594,10 +591,8 @@ class TouchpadView(
         if (pillAlpha > 0.01f) {
             val label = if (inTutorial && activeCount > 0) {
                 "$activeCount ${if (activeCount == 1) "dedo" else "dedos"}"
-            } else if (isConnected) {
-                "USB · Conectado"
             } else {
-                "Esperando PC..."
+                transportProvider().statusLabel()
             }
             val textW = textPaint.measureText(label)
             val pillW = textW + 42f * density
@@ -1013,7 +1008,6 @@ class TouchpadView(
 
         val prevValidCount = activeCount
         var outCount = 0
-        var offset = 4
 
         for (i in 0 until count) {
             if (i == upIndex) continue
@@ -1024,19 +1018,9 @@ class TouchpadView(
             val py = event.getY(i).coerceIn(0f, h)
             activeX[outCount] = px
             activeY[outCount] = py
-
-            val ix = ((px / w) * MAX_X).roundToInt().coerceIn(0, MAX_X)
-            val iy = ((py / h) * MAX_Y).roundToInt().coerceIn(0, MAX_Y)
-
-            packetBuf[offset] = (pid and 0xFF).toByte()
-            packetBuf[offset + 1] = ((pid ushr 8) and 0xFF).toByte()
-            packetBuf[offset + 2] = ((pid ushr 16) and 0xFF).toByte()
-            packetBuf[offset + 3] = ((pid ushr 24) and 0xFF).toByte()
-            packetBuf[offset + 4] = (ix and 0xFF).toByte()
-            packetBuf[offset + 5] = ((ix ushr 8) and 0xFF).toByte()
-            packetBuf[offset + 6] = (iy and 0xFF).toByte()
-            packetBuf[offset + 7] = ((iy ushr 8) and 0xFF).toByte()
-            offset += 8
+            activeIds[outCount] = pid
+            activeScaledX[outCount] = ((px / w) * MAX_X).roundToInt().coerceIn(0, MAX_X)
+            activeScaledY[outCount] = ((py / h) * MAX_Y).roundToInt().coerceIn(0, MAX_Y)
             outCount++
         }
 
@@ -1058,13 +1042,8 @@ class TouchpadView(
         }
 
         activeCount = outCount
-        packetBuf[0] = MAGIC
-        packetBuf[1] = VERSION
-        packetBuf[2] = outCount.toByte()
-        packetBuf[3] = 0
-
         val isMoveOnly = (action == MotionEvent.ACTION_MOVE && outCount == prevValidCount)
-        transport.enqueue(packetBuf, offset, isMoveOnly)
+        transportProvider().sendTouchFrame(outCount, activeIds, activeScaledX, activeScaledY, isMoveOnly)
 
         val isGamer = prefs.themeMode == TabPadPrefs.THEME_GAMER
         if (isGamer && outCount > 0) {
