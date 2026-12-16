@@ -1,5 +1,11 @@
 <p align="center">
-  <img src=".github/banner.svg" width="100%" alt="TabPad: turn an Android tablet into a native Linux multitouch trackpad">
+  <a href="https://raveneibu.github.io/#project-tabpad">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/banner-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset=".github/banner-light.png">
+      <img src=".github/banner-dark.png" width="100%" alt="TabPad: turn an Android tablet into a native Linux multitouch trackpad">
+    </picture>
+  </a>
 </p>
 
 <p align="center">
@@ -59,4 +65,4 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ---
 
-Part of **[The Bench by @RavenEibu](https://raveneibu.github.io/)** · Support open-source work via **[Ko-fi](https://ko-fi.com/raveneibu)** (USD) or **[Cafecito](https://cafecito.app/raveneibu)** (AR).
+Built by **Agustín Arce Martínez** (`@RavenEibu`) · **[Portfolio & CV](https://raveneibu.github.io/)** · Support via **[Ko-fi](https://ko-fi.com/raveneibu)** (USD) or **[Cafecito](https://cafecito.app/raveneibu)** (ARS).
