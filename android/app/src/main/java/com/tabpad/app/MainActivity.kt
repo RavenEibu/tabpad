@@ -26,6 +26,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var transport: FrameTransport
     private lateinit var touchpadView: TouchpadView
 
+    @Volatile private var lastOpenRgbMode: Int = FrameTransport.ORGB_UNAVAIL
+    @Volatile private var lastOpenRgbColor: Int = Color.parseColor("#00F0FF")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         prefs = TabPadPrefs(this)
         applyNightMode()
@@ -37,11 +40,23 @@ class MainActivity : AppCompatActivity() {
         haptics = HapticEngine(this, prefs)
         applyKeepScreenOn()
 
-        transport = FrameTransport(port = 6969) { connected ->
-            if (::touchpadView.isInitialized) {
-                touchpadView.isConnected = connected
+        transport = FrameTransport(
+            port = 6969,
+            onConnectionChanged = { connected ->
+                if (::touchpadView.isInitialized) {
+                    touchpadView.isConnected = connected
+                }
+            },
+            onOpenRgbSync = { mode, r, g, b ->
+                lastOpenRgbMode = mode
+                if (r != 0 || g != 0 || b != 0) {
+                    lastOpenRgbColor = Color.rgb(r, g, b)
+                }
+                if (::touchpadView.isInitialized) {
+                    touchpadView.updateOpenRgb(mode, r, g, b)
+                }
             }
-        }
+        )
 
         touchpadView = TouchpadView(
             context = this,
@@ -97,10 +112,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun themeHintFor(mode: Int): String = when (mode) {
-        TabPadPrefs.THEME_OLED -> "Negro puro #000000 con auto-ocultado y pixel-shift anti burn-in."
+        TabPadPrefs.THEME_OLED -> "Negro puro #000000 con auto-ocultado y pixel-shift de 1px."
         TabPadPrefs.THEME_DARK -> "Superficie oscura con borde sutil y botón ··· visible."
-        TabPadPrefs.THEME_GAMER -> "Fondo negro puro #000000 con borde RGB y ondas reactivas estilo Keychron."
+        TabPadPrefs.THEME_GAMER -> "Fondo negro puro #000000 con borde RGB y ondas reactivas."
         else -> "Sigue el tema claro/oscuro y Material You de la tablet."
+    }
+
+    private fun openRgbStatusLabel(): String = when (lastOpenRgbMode) {
+        FrameTransport.ORGB_RAINBOW -> "OpenRGB conectado · Modo Rainbow"
+        FrameTransport.ORGB_BREATHING -> "OpenRGB conectado · Pulso #${String.format("%06X", 0xFFFFFF and lastOpenRgbColor)}"
+        FrameTransport.ORGB_STATIC -> "OpenRGB conectado · Fijo #${String.format("%06X", 0xFFFFFF and lastOpenRgbColor)}"
+        FrameTransport.ORGB_OFF -> "OpenRGB conectado · Perfil apagado"
+        else -> "OpenRGB SDK (:6742): no detectado (iniciá openrgb --server)"
     }
 
     private fun showSideSheetMenu() {
@@ -117,15 +140,23 @@ class MainActivity : AppCompatActivity() {
         val toggleTheme = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleThemeMode)
         val tvThemeHint = view.findViewById<TextView>(R.id.tvThemeHint)
         val layoutRgb = view.findViewById<LinearLayout>(R.id.layoutRgbControls)
+        val switchOpenRgb = view.findViewById<MaterialSwitch>(R.id.switchOpenRgbSync)
+        val tvOpenRgbStatus = view.findViewById<TextView>(R.id.tvOpenRgbStatus)
         val toggleRgbEffect = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbEffect)
         val layoutSwatches = view.findViewById<LinearLayout>(R.id.layoutRgbSwatches)
         val toggleRgbSpeed = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbSpeed)
         val toggleRgbBrightness = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleRgbBrightness)
 
-        val switchVolumeEdge = view.findViewById<MaterialSwitch>(R.id.switchVolumeEdge)
         val switchPixelShift = view.findViewById<MaterialSwitch>(R.id.switchPixelShift)
         val switchTouchFeedback = view.findViewById<MaterialSwitch>(R.id.switchTouchFeedback)
         val switchKeepScreenOn = view.findViewById<MaterialSwitch>(R.id.switchKeepScreenOn)
+
+        val switchVolumeEdge = view.findViewById<MaterialSwitch>(R.id.switchVolumeEdge)
+        val toggleVolumeSide = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleVolumeSide)
+
+        val switchPalm = view.findViewById<MaterialSwitch>(R.id.switchPalmRejection)
+        val togglePalmSens = view.findViewById<MaterialButtonToggleGroup>(R.id.togglePalmSensitivity)
+        val toggleDeadZone = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleBottomDeadZone)
 
         val tvNoVib = view.findViewById<TextView>(R.id.tvNoVibratorNote)
         val switchHaptics = view.findViewById<MaterialSwitch>(R.id.switchHaptics)
@@ -137,15 +168,8 @@ class MainActivity : AppCompatActivity() {
         statusDot.setBackgroundColor(if (connected) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B"))
         tvStatus.text = if (connected) "USB · Conectado" else "Esperando PC..."
 
-        btnTutorial.text = if (prefs.tutorialMode) {
-            "Salir del modo tutorial"
-        } else {
-            "Abrir modo tutorial de gestos"
-        }
-
-        if (!haptics.hasVibrator) {
-            tvNoVib.visibility = View.VISIBLE
-        }
+        btnTutorial.text = if (prefs.tutorialMode) "Salir del modo tutorial" else "Abrir modo tutorial de gestos"
+        if (!haptics.hasVibrator) tvNoVib.visibility = View.VISIBLE
 
         toggleTheme.check(
             when (prefs.themeMode) {
@@ -157,6 +181,10 @@ class MainActivity : AppCompatActivity() {
         )
         tvThemeHint.text = themeHintFor(prefs.themeMode)
         layoutRgb.visibility = if (prefs.themeMode == TabPadPrefs.THEME_GAMER) View.VISIBLE else View.GONE
+
+        switchOpenRgb.isChecked = prefs.rgbSyncOpenRgb
+        tvOpenRgbStatus.text = openRgbStatusLabel()
+        tvOpenRgbStatus.visibility = if (prefs.rgbSyncOpenRgb) View.VISIBLE else View.GONE
 
         toggleRgbEffect.check(
             when (prefs.rgbEffect) {
@@ -193,7 +221,6 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
-
         val totalSwatches = TabPadPrefs.RGB_PALETTE.size + 1
         for (i in 0 until totalSwatches) {
             val v = View(this)
@@ -201,21 +228,14 @@ class MainActivity : AppCompatActivity() {
             val lp = LinearLayout.LayoutParams(sz, sz)
             if (i > 0) lp.marginStart = (10f * d).toInt()
             v.layoutParams = lp
-
-            val drawable = if (i < TabPadPrefs.RGB_PALETTE.size) {
-                GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(TabPadPrefs.RGB_PALETTE[i])
-                }
+            v.background = if (i < TabPadPrefs.RGB_PALETTE.size) {
+                GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(TabPadPrefs.RGB_PALETTE[i]) }
             } else {
                 GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
                     intArrayOf(0xFFFF0055.toInt(), 0xFF00FF66.toInt(), 0xFF00F0FF.toInt(), 0xFFC800FF.toInt())
-                ).apply {
-                    shape = GradientDrawable.OVAL
-                }
+                ).apply { shape = GradientDrawable.OVAL }
             }
-            v.background = drawable
             v.setOnClickListener {
                 prefs.rgbColorIndex = i
                 refreshSwatchBorders()
@@ -226,19 +246,34 @@ class MainActivity : AppCompatActivity() {
         }
         refreshSwatchBorders()
 
-        switchVolumeEdge.isChecked = prefs.volumeEdgeEnabled
         switchPixelShift.isChecked = prefs.pixelShiftEnabled
         switchTouchFeedback.isChecked = prefs.showTouchFeedback
         switchKeepScreenOn.isChecked = prefs.keepScreenOn
 
-        fun updateHapticSubControls(enabled: Boolean) {
-            toggleStrength.isEnabled = enabled
-            for (i in 0 until toggleStrength.childCount) {
-                toggleStrength.getChildAt(i).isEnabled = enabled
-            }
-            switchHapticTouch.isEnabled = enabled
-            switchHapticMultitouch.isEnabled = enabled
+        switchVolumeEdge.isChecked = prefs.volumeEdgeEnabled
+        toggleVolumeSide.check(if (prefs.volumeEdgeSide == TabPadPrefs.VOL_SIDE_RIGHT) R.id.btnVolRight else R.id.btnVolLeft)
+        fun setGroupEnabled(g: MaterialButtonToggleGroup, en: Boolean) {
+            g.isEnabled = en
+            for (i in 0 until g.childCount) g.getChildAt(i).isEnabled = en
         }
+        setGroupEnabled(toggleVolumeSide, prefs.volumeEdgeEnabled)
+
+        switchPalm.isChecked = prefs.palmRejectionEnabled
+        togglePalmSens.check(
+            when (prefs.palmSensitivity) {
+                0 -> R.id.btnPalmLow
+                2 -> R.id.btnPalmHigh
+                else -> R.id.btnPalmMed
+            }
+        )
+        setGroupEnabled(togglePalmSens, prefs.palmRejectionEnabled)
+        toggleDeadZone.check(
+            when (prefs.bottomDeadZone) {
+                1 -> R.id.btnDeadSmall
+                2 -> R.id.btnDeadLarge
+                else -> R.id.btnDeadOff
+            }
+        )
 
         switchHaptics.isChecked = prefs.hapticsEnabled
         toggleStrength.check(
@@ -250,7 +285,9 @@ class MainActivity : AppCompatActivity() {
         )
         switchHapticTouch.isChecked = prefs.hapticOnTouch
         switchHapticMultitouch.isChecked = prefs.hapticOnMultitouch
-        updateHapticSubControls(prefs.hapticsEnabled)
+        setGroupEnabled(toggleStrength, prefs.hapticsEnabled)
+        switchHapticTouch.isEnabled = prefs.hapticsEnabled
+        switchHapticMultitouch.isEnabled = prefs.hapticsEnabled
 
         btnClose.setOnClickListener { sheet.dismiss() }
         btnReconnect.setOnClickListener {
@@ -286,6 +323,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        switchOpenRgb.setOnCheckedChangeListener { _, isChecked ->
+            prefs.rgbSyncOpenRgb = isChecked
+            tvOpenRgbStatus.text = openRgbStatusLabel()
+            tvOpenRgbStatus.visibility = if (isChecked) View.VISIBLE else View.GONE
+            touchpadView.invalidate()
+        }
+
         toggleRgbEffect.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             prefs.rgbEffect = when (checkedId) {
@@ -299,26 +343,13 @@ class MainActivity : AppCompatActivity() {
 
         toggleRgbSpeed.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            prefs.rgbSpeed = when (checkedId) {
-                R.id.btnRgbSpeedSlow -> 0
-                R.id.btnRgbSpeedFast -> 2
-                else -> 1
-            }
+            prefs.rgbSpeed = when (checkedId) { 0, R.id.btnRgbSpeedSlow -> 0; R.id.btnRgbSpeedFast -> 2; else -> 1 }
             touchpadView.invalidate()
         }
 
         toggleRgbBrightness.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            prefs.rgbBrightness = when (checkedId) {
-                R.id.btnRgbBrightLow -> 0
-                R.id.btnRgbBrightHigh -> 2
-                else -> 1
-            }
-            touchpadView.invalidate()
-        }
-
-        switchVolumeEdge.setOnCheckedChangeListener { _, isChecked ->
-            prefs.volumeEdgeEnabled = isChecked
+            prefs.rgbBrightness = when (checkedId) { R.id.btnRgbBrightLow -> 0; R.id.btnRgbBrightHigh -> 2; else -> 1 }
             touchpadView.invalidate()
         }
 
@@ -326,38 +357,55 @@ class MainActivity : AppCompatActivity() {
             prefs.pixelShiftEnabled = isChecked
             touchpadView.resolveThemeColors()
         }
-
         switchTouchFeedback.setOnCheckedChangeListener { _, isChecked ->
             prefs.showTouchFeedback = isChecked
             touchpadView.invalidate()
         }
-
         switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
             prefs.keepScreenOn = isChecked
             applyKeepScreenOn()
         }
 
+        switchVolumeEdge.setOnCheckedChangeListener { _, isChecked ->
+            prefs.volumeEdgeEnabled = isChecked
+            setGroupEnabled(toggleVolumeSide, isChecked)
+            touchpadView.invalidate()
+        }
+        toggleVolumeSide.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.volumeEdgeSide = if (checkedId == R.id.btnVolRight) TabPadPrefs.VOL_SIDE_RIGHT else TabPadPrefs.VOL_SIDE_LEFT
+            touchpadView.invalidate()
+        }
+
+        switchPalm.setOnCheckedChangeListener { _, isChecked ->
+            prefs.palmRejectionEnabled = isChecked
+            setGroupEnabled(togglePalmSens, isChecked)
+        }
+        togglePalmSens.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.palmSensitivity = when (checkedId) { R.id.btnPalmLow -> 0; R.id.btnPalmHigh -> 2; else -> 1 }
+        }
+        toggleDeadZone.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.bottomDeadZone = when (checkedId) { R.id.btnDeadSmall -> 1; R.id.btnDeadLarge -> 2; else -> 0 }
+        }
+
         switchHaptics.setOnCheckedChangeListener { _, isChecked ->
             prefs.hapticsEnabled = isChecked
-            updateHapticSubControls(isChecked)
+            setGroupEnabled(toggleStrength, isChecked)
+            switchHapticTouch.isEnabled = isChecked
+            switchHapticMultitouch.isEnabled = isChecked
             if (isChecked) haptics.preview(view)
         }
-
         toggleStrength.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            prefs.hapticStrength = when (checkedId) {
-                R.id.btnHapticLow -> 0
-                R.id.btnHapticHigh -> 2
-                else -> 1
-            }
+            prefs.hapticStrength = when (checkedId) { R.id.btnHapticLow -> 0; R.id.btnHapticHigh -> 2; else -> 1 }
             if (prefs.hapticsEnabled) haptics.preview(view)
         }
-
         switchHapticTouch.setOnCheckedChangeListener { _, isChecked ->
             prefs.hapticOnTouch = isChecked
             if (isChecked && prefs.hapticsEnabled) haptics.preview(view)
         }
-
         switchHapticMultitouch.setOnCheckedChangeListener { _, isChecked ->
             prefs.hapticOnMultitouch = isChecked
             if (isChecked && prefs.hapticsEnabled) haptics.preview(view)

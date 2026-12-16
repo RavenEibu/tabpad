@@ -19,6 +19,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.color.MaterialColors
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -40,15 +41,16 @@ class TouchpadView(
         private const val MEDIA_COUNT: Byte = 0xFE.toByte()
         private const val MEDIA_VOL_UP: Byte = 1
         private const val MEDIA_VOL_DOWN: Byte = 2
+        private const val MEDIA_MUTE: Byte = 3
 
         private const val HUD_HOLD_MS = 2400L
         private const val HUD_FADE_MS = 500L
         private const val PIXEL_SHIFT_INTERVAL_MS = 35000L
         private const val VOL_HUD_FADE_MS = 750L
+        private const val VOL_DOUBLE_TAP_MS = 340L
         private const val MAX_RIPPLES = 24
         private const val RIPPLE_DURATION_MS = 520L
 
-        // Imperceptible 1px-per-step closed drift path within [-3px .. +3px]
         private val SHIFT_X_PATH = floatArrayOf(
             0f, 1f, 2f, 3f, 3f, 3f, 3f, 2f, 1f, 0f, -1f, -2f,
             -3f, -3f, -3f, -3f, -2f, -1f, 0f, 1f, 1f, 0f, -1f, -1f
@@ -76,7 +78,7 @@ class TouchpadView(
         GestureCard(1, "1 dedo", "Mover cursor", "Tap = clic izquierdo"),
         GestureCard(2, "2 dedos", "Scroll / Pellizcar zoom", "Tap = clic derecho"),
         GestureCard(3, "3 dedos", "Arriba = Vista general", "Izq/Der = Escritorios"),
-        GestureCard(4, "Borde izq. / 4d", "Deslizar izq = Volumen", "4 dedos = Escritorio")
+        GestureCard(4, "Borde / 4 dedos", "Deslizar = Vol · 2× = Mute", "4 dedos = Escritorio")
     )
 
     // Pre-allocated hot-path arrays (zero allocations per touch event)
@@ -85,6 +87,9 @@ class TouchpadView(
     private val activeX = FloatArray(MAX_POINTERS)
     private val activeY = FloatArray(MAX_POINTERS)
     private var activeCount = 0
+
+    // Palm rejection pointer tracking (zero allocations)
+    private val rejectedPtrs = BooleanArray(64)
 
     // Pre-allocated RGB ripple ring pool
     private val rippleX = FloatArray(MAX_RIPPLES)
@@ -97,18 +102,25 @@ class TouchpadView(
     private val density = resources.displayMetrics.density
     private val hsvTmp = FloatArray(3)
 
-    // Imperceptible 1px pixel-shift state (in physical pixels, NOT dp)
+    // Imperceptible 1px pixel-shift state
     private var pixelShiftIdx = 0
     private var shiftX = 0f
     private var shiftY = 0f
 
-    // Left-edge volume slide state
+    // Edge volume slider + double-tap mute state
     private var volumeDragging = false
+    private var volumeMoved = false
+    private var volumeDownY = 0f
     private var volumeLastY = 0f
     private var volumeAccumDy = 0f
     private var volumeThumbY = 0f
-    private var volumeLastDir = 0
+    private var volumeLastTapMs = 0L
+    private var volumeBadgeText = "VOL +"
     private var volumeHudUntil = 0L
+
+    // Live OpenRGB sync state
+    @Volatile var openRgbMode: Int = FrameTransport.ORGB_UNAVAIL
+    @Volatile var openRgbColor: Int = Color.parseColor("#00F0FF")
 
     // Theme colors
     private var colBg = Color.BLACK
@@ -285,6 +297,14 @@ class TouchpadView(
         super.onDetachedFromWindow()
     }
 
+    fun updateOpenRgb(mode: Int, r: Int, g: Int, b: Int) {
+        openRgbMode = mode
+        if (r != 0 || g != 0 || b != 0) {
+            openRgbColor = Color.rgb(r, g, b)
+        }
+        postInvalidate()
+    }
+
     fun resolveThemeColors() {
         if (!prefs.pixelShiftEnabled) {
             shiftX = 0f
@@ -314,7 +334,6 @@ class TouchpadView(
                 colMenuDot = Color.parseColor("#CBD5E1")
             }
             TabPadPrefs.THEME_GAMER -> {
-                // Gamer mode interior is ALWAYS pure #000000 OLED black
                 colBg = Color.BLACK
                 colBezel = Color.TRANSPARENT
                 colAccent = currentRgbBaseColor(SystemClock.uptimeMillis())
@@ -358,6 +377,22 @@ class TouchpadView(
         invalidate()
     }
 
+    private fun isUsingOpenRgbSync(): Boolean {
+        return prefs.rgbSyncOpenRgb && openRgbMode != FrameTransport.ORGB_UNAVAIL
+    }
+
+    private fun effectiveRgbEffect(): Int {
+        if (isUsingOpenRgbSync()) {
+            return when (openRgbMode) {
+                FrameTransport.ORGB_RAINBOW -> TabPadPrefs.RGB_WAVE
+                FrameTransport.ORGB_BREATHING -> TabPadPrefs.RGB_BREATHING
+                FrameTransport.ORGB_OFF -> TabPadPrefs.RGB_REACTIVE
+                else -> TabPadPrefs.RGB_STATIC
+            }
+        }
+        return prefs.rgbEffect
+    }
+
     private fun rgbSpeedMultiplier(): Float = when (prefs.rgbSpeed) {
         0 -> 0.45f
         2 -> 2.1f
@@ -371,14 +406,20 @@ class TouchpadView(
     }
 
     private fun currentRgbBaseColor(nowMs: Long, hueOffset: Float = 0f): Int {
+        if (isUsingOpenRgbSync()) {
+            if (openRgbMode == FrameTransport.ORGB_RAINBOW) {
+                val hue = ((nowMs * 0.06f * rgbSpeedMultiplier()) + hueOffset) % 360f
+                hsvTmp[0] = hue; hsvTmp[1] = 0.95f; hsvTmp[2] = 1.0f
+                return Color.HSVToColor(hsvTmp)
+            }
+            return openRgbColor
+        }
         val idx = prefs.rgbColorIndex
         return if (idx in TabPadPrefs.RGB_PALETTE.indices) {
             TabPadPrefs.RGB_PALETTE[idx]
         } else {
             val hue = ((nowMs * 0.06f * rgbSpeedMultiplier()) + hueOffset) % 360f
-            hsvTmp[0] = hue
-            hsvTmp[1] = 0.95f
-            hsvTmp[2] = 1.0f
+            hsvTmp[0] = hue; hsvTmp[1] = 0.95f; hsvTmp[2] = 1.0f
             Color.HSVToColor(hsvTmp)
         }
     }
@@ -388,10 +429,10 @@ class TouchpadView(
         rippleX[rippleCursor] = x
         rippleY[rippleCursor] = y
         rippleStart[rippleCursor] = now
-        rippleColor[rippleCursor] = if (prefs.rgbEffect == TabPadPrefs.RGB_WAVE || prefs.rgbColorIndex == 6) {
+        val eff = effectiveRgbEffect()
+        rippleColor[rippleCursor] = if (eff == TabPadPrefs.RGB_WAVE || (!isUsingOpenRgbSync() && prefs.rgbColorIndex == 6)) {
             hsvTmp[0] = ((now * 0.08f * rgbSpeedMultiplier()) + fingerIdx * 55f) % 360f
-            hsvTmp[1] = 0.95f
-            hsvTmp[2] = 1.0f
+            hsvTmp[1] = 0.95f; hsvTmp[2] = 1.0f
             Color.HSVToColor(hsvTmp)
         } else {
             currentRgbBaseColor(now, fingerIdx * 45f)
@@ -399,11 +440,11 @@ class TouchpadView(
         rippleCursor = (rippleCursor + 1) % MAX_RIPPLES
     }
 
-    private fun sendVolumeStep(up: Boolean) {
-        mediaBuf[3] = if (up) MEDIA_VOL_UP else MEDIA_VOL_DOWN
+    private fun sendMediaAction(action: Byte, badge: String) {
+        mediaBuf[3] = action
         transport.enqueue(mediaBuf, 4, isMoveOnly = false)
         haptics.onSingleTouch(this)
-        volumeLastDir = if (up) 1 else -1
+        volumeBadgeText = badge
         volumeHudUntil = SystemClock.uptimeMillis() + VOL_HUD_FADE_MS
         removeCallbacks(hideVolHudRunnable)
         postDelayed(hideVolHudRunnable, VOL_HUD_FADE_MS + 40)
@@ -473,9 +514,9 @@ class TouchpadView(
             canvas.drawRoundRect(bezelRect, 22f * density, 22f * density, bezelPaint)
         }
 
-        // 2. Left-edge volume strip
+        // 2. Edge volume strip (left or right side)
         if (prefs.volumeEdgeEnabled) {
-            drawLeftVolumeStrip(canvas, now, isOled, isGamer, inTutorial)
+            drawVolumeStrip(canvas, now, isOled, isGamer, inTutorial)
         }
 
         // 3. Finger touch circles
@@ -483,11 +524,11 @@ class TouchpadView(
             val r = (if (isGamer) 28f else 24f) * density
             val baseCol = if (isGamer) currentRgbBaseColor(now) else colAccent
             val bright = if (isGamer) rgbBrightnessMultiplier() else 1f
+            val eff = effectiveRgbEffect()
             for (i in 0 until activeCount) {
-                val c = if (isGamer && (prefs.rgbEffect == TabPadPrefs.RGB_WAVE || prefs.rgbColorIndex == 6)) {
+                val c = if (isGamer && (eff == TabPadPrefs.RGB_WAVE || (!isUsingOpenRgbSync() && prefs.rgbColorIndex == 6))) {
                     hsvTmp[0] = ((now * 0.08f * rgbSpeedMultiplier()) + i * 65f) % 360f
-                    hsvTmp[1] = 0.95f
-                    hsvTmp[2] = 1.0f
+                    hsvTmp[1] = 0.95f; hsvTmp[2] = 1.0f
                     Color.HSVToColor(hsvTmp)
                 } else {
                     baseCol
@@ -510,7 +551,7 @@ class TouchpadView(
             drawTutorialOverlay(canvas)
         }
 
-        // 5. TOP-LEFT connection status: full pill fades away leaving ONLY the hardware LED dot
+        // 5. TOP-LEFT connection status (full pill fades to tiny hardware LED dot)
         drawTopLeftStatusLed(canvas, isOled, inTutorial)
 
         // 6. TOP-RIGHT menu icon (···) with imperceptible 1px pixel-shift
@@ -549,7 +590,6 @@ class TouchpadView(
             else -> Color.parseColor("#F59E0B")
         }
 
-        // Full text pill fades out after 2.4s (stays visible during Tutorial mode)
         val pillAlpha = if (inTutorial) 1f else hudAlpha
         if (pillAlpha > 0.01f) {
             val label = if (inTutorial && activeCount > 0) {
@@ -574,7 +614,6 @@ class TouchpadView(
             canvas.drawText(label, pillLeft + 27f * density, textY, textPaint)
         }
 
-        // Hardware-like LED status dot remains visible cleanly (dimmer in OLED to protect pixels + 1px pixel-shift)
         val ledAlpha = when {
             pillAlpha > 0.2f -> 1f
             isOled -> if (isConnected) 0.42f else 0.72f
@@ -589,7 +628,7 @@ class TouchpadView(
         canvas.drawCircle(ledCx, ledCy, 4f * density, dotPaint)
     }
 
-    private fun drawLeftVolumeStrip(
+    private fun drawVolumeStrip(
         canvas: Canvas,
         now: Long,
         isOled: Boolean,
@@ -605,8 +644,13 @@ class TouchpadView(
         val alpha = if (active) 0.92f else idleAlpha
         if (alpha <= 0.01f) return
 
+        val onRight = prefs.volumeEdgeSide == TabPadPrefs.VOL_SIDE_RIGHT
         val trackW = (if (active) 6f else 3f) * density
-        val trackX = safeInsetLeft + 18f * density + shiftX
+        val trackX = if (onRight) {
+            width - safeInsetRight - 18f * density - trackW + shiftX
+        } else {
+            safeInsetLeft + 18f * density + shiftX
+        }
         val trackTop = height * 0.26f + shiftY
         val trackBottom = height * 0.74f + shiftY
         volBarRect.set(trackX, trackTop, trackX + trackW, trackBottom)
@@ -625,11 +669,10 @@ class TouchpadView(
             tmpRect.set(trackX - 1f * density, thumbCy - thumbH / 2f, trackX + trackW + 1f * density, thumbCy + thumbH / 2f)
             canvas.drawRoundRect(tmpRect, trackW, trackW, volAccentPaint)
 
-            val volLabel = if (volumeLastDir >= 0) "VOL +" else "VOL −"
-            val tw = textPaint.measureText(volLabel)
+            val tw = textPaint.measureText(volumeBadgeText)
             val bW = tw + 24f * density
             val bH = 32f * density
-            val bLeft = trackX + 18f * density
+            val bLeft = if (onRight) trackX - bW - 14f * density else trackX + trackW + 14f * density
             val bTop = (thumbCy - bH / 2f).coerceIn(safeInsetTop + 64f * density, height - safeInsetBottom - bH - 20f * density)
             tmpRect.set(bLeft, bTop, bLeft + bW, bTop + bH)
 
@@ -641,12 +684,15 @@ class TouchpadView(
             textPaint.alpha = 255
             val fm = textPaint.fontMetrics
             val ty = bTop + bH / 2f - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(volLabel, bLeft + 12f * density, ty, textPaint)
+            canvas.drawText(volumeBadgeText, bLeft + 12f * density, ty, textPaint)
         }
     }
 
     private fun drawGamerRgb(canvas: Canvas, now: Long): Boolean {
-        val effect = prefs.rgbEffect
+        if (isUsingOpenRgbSync() && openRgbMode == FrameTransport.ORGB_OFF) {
+            return false // OpenRGB profile is Off -> stay pure #000000 black
+        }
+        val effect = effectiveRgbEffect()
         val speed = rgbSpeedMultiplier()
         val bright = rgbBrightnessMultiplier()
         val pad = 10f * density
@@ -681,7 +727,7 @@ class TouchpadView(
             TabPadPrefs.RGB_STATIC -> {
                 val c = currentRgbBaseColor(now)
                 drawLayeredPerimeter(canvas, radius, null, c, bright)
-                if (prefs.rgbColorIndex == 6) keepAnimating = true
+                if (!isUsingOpenRgbSync() && prefs.rgbColorIndex == 6) keepAnimating = true
             }
             TabPadPrefs.RGB_REACTIVE -> {
                 if (activeCount > 0) {
@@ -794,13 +840,38 @@ class TouchpadView(
         }
     }
 
+    private fun palmMajorThresholdPx(): Float = when (prefs.palmSensitivity) {
+        0 -> 58f * density
+        2 -> 32f * density
+        else -> 44f * density
+    }
+
+    private fun bottomDeadZonePx(): Float = when (prefs.bottomDeadZone) {
+        1 -> 28f * density
+        2 -> 52f * density
+        else -> 0f
+    }
+
+    private fun isInVolumeStrip(x: Float, y: Float): Boolean {
+        val topGuardY = safeInsetTop + 66f * density
+        if (y < topGuardY) return false
+        val stripW = 46f * density
+        return if (prefs.volumeEdgeSide == TabPadPrefs.VOL_SIDE_RIGHT) {
+            x >= width - safeInsetRight - stripW
+        } else {
+            x <= safeInsetLeft + stripW
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
 
         if (action == MotionEvent.ACTION_DOWN) {
             requestUnbufferedDispatch(event)
+            rejectedPtrs.fill(false)
         }
 
+        // 1. Exit tutorial button
         if (prefs.tutorialMode) {
             if (action == MotionEvent.ACTION_DOWN && event.pointerCount == 1 &&
                 exitTutRect.contains(event.x, event.y)
@@ -811,9 +882,7 @@ class TouchpadView(
             if (exitTutTouchDown) {
                 if (action == MotionEvent.ACTION_MOVE && event.pointerCount == 1 &&
                     exitTutRect.contains(event.x, event.y)
-                ) {
-                    return true
-                }
+                ) return true
                 if (action == MotionEvent.ACTION_UP && exitTutRect.contains(event.x, event.y)) {
                     exitTutTouchDown = false
                     haptics.onSingleTouch(this)
@@ -824,6 +893,7 @@ class TouchpadView(
             }
         }
 
+        // 2. Top-right menu button
         if (action == MotionEvent.ACTION_DOWN && event.pointerCount == 1 &&
             menuHitRect.contains(event.x, event.y)
         ) {
@@ -833,9 +903,7 @@ class TouchpadView(
         if (menuTouchDown) {
             if (action == MotionEvent.ACTION_MOVE && event.pointerCount == 1 &&
                 menuHitRect.contains(event.x, event.y)
-            ) {
-                return true
-            }
+            ) return true
             if (action == MotionEvent.ACTION_UP && menuHitRect.contains(event.x, event.y)) {
                 menuTouchDown = false
                 haptics.onSingleTouch(this)
@@ -846,14 +914,14 @@ class TouchpadView(
             menuTouchDown = false
         }
 
+        // 3. Edge volume slide + double-tap Mute
         if (prefs.volumeEdgeEnabled) {
-            val leftStripMaxX = safeInsetLeft + 46f * density
-            val topGuardY = safeInsetTop + 64f * density
-
             if (action == MotionEvent.ACTION_DOWN && event.pointerCount == 1 &&
-                event.x <= leftStripMaxX && event.y >= topGuardY
+                isInVolumeStrip(event.x, event.y)
             ) {
                 volumeDragging = true
+                volumeMoved = false
+                volumeDownY = event.y
                 volumeLastY = event.y
                 volumeThumbY = event.y
                 volumeAccumDy = 0f
@@ -870,22 +938,34 @@ class TouchpadView(
                     val dy = event.y - volumeLastY
                     volumeLastY = event.y
                     volumeThumbY = event.y
+                    if (abs(event.y - volumeDownY) > 10f * density) {
+                        volumeMoved = true
+                    }
                     volumeAccumDy += dy
                     val stepPx = 22f * density
                     while (volumeAccumDy <= -stepPx) {
                         volumeAccumDy += stepPx
-                        sendVolumeStep(up = true)
+                        sendMediaAction(MEDIA_VOL_UP, "VOL +")
                     }
                     while (volumeAccumDy >= stepPx) {
                         volumeAccumDy -= stepPx
-                        sendVolumeStep(up = false)
+                        sendMediaAction(MEDIA_VOL_DOWN, "VOL −")
                     }
                     volumeHudUntil = SystemClock.uptimeMillis() + VOL_HUD_FADE_MS
                     invalidate()
                     return true
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     volumeDragging = false
-                    volumeHudUntil = SystemClock.uptimeMillis() + VOL_HUD_FADE_MS
+                    val now = SystemClock.uptimeMillis()
+                    if (action == MotionEvent.ACTION_UP && !volumeMoved) {
+                        if (now - volumeLastTapMs <= VOL_DOUBLE_TAP_MS) {
+                            volumeLastTapMs = 0L
+                            sendMediaAction(MEDIA_MUTE, "MUTE")
+                        } else {
+                            volumeLastTapMs = now
+                        }
+                    }
+                    volumeHudUntil = now + VOL_HUD_FADE_MS
                     removeCallbacks(hideVolHudRunnable)
                     postDelayed(hideVolHudRunnable, VOL_HUD_FADE_MS + 40)
                     invalidate()
@@ -894,9 +974,34 @@ class TouchpadView(
             }
         }
 
-        when (action) {
-            MotionEvent.ACTION_DOWN -> haptics.onSingleTouch(this)
-            MotionEvent.ACTION_POINTER_DOWN -> haptics.onMultitouchFingerAdded(this)
+        // 4. Palm rejection & bottom dead-zone check on pointer down / move
+        val deadBottomY = height - safeInsetBottom - bottomDeadZonePx()
+        val palmThreshold = palmMajorThresholdPx()
+
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            val idx = event.actionIndex
+            val pid = event.getPointerId(idx)
+            if (pid in rejectedPtrs.indices) {
+                val isPalm = prefs.palmRejectionEnabled && (
+                    event.getToolType(idx) == 5 ||
+                        event.getTouchMajor(idx) > palmThreshold
+                    )
+                val isDeadZone = bottomDeadZonePx() > 0f && event.getY(idx) >= deadBottomY
+                if (isPalm || isDeadZone) {
+                    rejectedPtrs[pid] = true
+                }
+            }
+        } else if (action == MotionEvent.ACTION_MOVE && prefs.palmRejectionEnabled) {
+            for (i in 0 until event.pointerCount) {
+                val pid = event.getPointerId(i)
+                if (pid in rejectedPtrs.indices && !rejectedPtrs[pid]) {
+                    if (event.getToolType(i) == 5 ||
+                        event.getTouchMajor(i) > palmThreshold
+                    ) {
+                        rejectedPtrs[pid] = true
+                    }
+                }
+            }
         }
 
         val upIndex = if (action == MotionEvent.ACTION_POINTER_UP) event.actionIndex else -1
@@ -906,17 +1011,20 @@ class TouchpadView(
         val h = height.coerceAtLeast(1).toFloat()
         val count = if (isAllUp) 0 else event.pointerCount.coerceAtMost(MAX_POINTERS)
 
+        val prevValidCount = activeCount
         var outCount = 0
         var offset = 4
 
         for (i in 0 until count) {
             if (i == upIndex) continue
+            val pid = event.getPointerId(i)
+            if (pid in rejectedPtrs.indices && rejectedPtrs[pid]) continue
+
             val px = event.getX(i).coerceIn(0f, w)
             val py = event.getY(i).coerceIn(0f, h)
             activeX[outCount] = px
             activeY[outCount] = py
 
-            val pid = event.getPointerId(i)
             val ix = ((px / w) * MAX_X).roundToInt().coerceIn(0, MAX_X)
             val iy = ((py / h) * MAX_Y).roundToInt().coerceIn(0, MAX_Y)
 
@@ -932,23 +1040,37 @@ class TouchpadView(
             outCount++
         }
 
+        if (upIndex >= 0) {
+            val liftedId = event.getPointerId(upIndex)
+            if (liftedId in rejectedPtrs.indices) rejectedPtrs[liftedId] = false
+        }
+        if (isAllUp) {
+            rejectedPtrs.fill(false)
+        }
+
+        // Trigger haptics only for non-rejected touches
+        if (outCount > prevValidCount) {
+            if (prevValidCount == 0 && outCount == 1) {
+                haptics.onSingleTouch(this)
+            } else if (outCount > 1) {
+                haptics.onMultitouchFingerAdded(this)
+            }
+        }
+
         activeCount = outCount
         packetBuf[0] = MAGIC
         packetBuf[1] = VERSION
         packetBuf[2] = outCount.toByte()
         packetBuf[3] = 0
 
-        val isMoveOnly = (action == MotionEvent.ACTION_MOVE)
+        val isMoveOnly = (action == MotionEvent.ACTION_MOVE && outCount == prevValidCount)
         transport.enqueue(packetBuf, offset, isMoveOnly)
 
         val isGamer = prefs.themeMode == TabPadPrefs.THEME_GAMER
         if (isGamer && outCount > 0) {
             val now = SystemClock.uptimeMillis()
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-                val idx = event.actionIndex
-                if (idx < event.pointerCount) {
-                    spawnRipple(event.getX(idx), event.getY(idx), idx)
-                }
+            if (outCount > prevValidCount) {
+                spawnRipple(activeX[outCount - 1], activeY[outCount - 1], outCount - 1)
             } else if (action == MotionEvent.ACTION_MOVE && now - lastMoveRippleMs >= 55L) {
                 lastMoveRippleMs = now
                 for (i in 0 until outCount.coerceAtMost(4)) {

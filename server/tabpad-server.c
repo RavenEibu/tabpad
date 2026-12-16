@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -15,6 +16,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define MAX_SLOTS 10
@@ -23,6 +25,7 @@
 #define RES_UNITS_PER_MM 26  /* ~157mm x 98mm virtual touchpad */
 #define DEFAULT_PORT 6969
 #define PROTO_MAGIC 0x54
+#define PROTO_RGB_SYNC 0x55
 #define PROTO_VERSION 1
 #define PROTO_MEDIA_COUNT 0xFE
 #define PROTO_PING_COUNT 0xFF
@@ -31,13 +34,370 @@
 #define MEDIA_MUTE 3
 #define MAX_BATCH_EVENTS 96
 
+#define OPENRGB_PORT 6742
+#define OPENRGB_PROTO_VER 3
+#define ORGB_PKT_REQ_COUNT 0
+#define ORGB_PKT_REQ_DATA 1
+#define ORGB_PKT_REQ_PROTO_VER 40
+#define ORGB_PKT_SET_CLIENT_NAME 50
+
+#define RGB_SYNC_OFF 0
+#define RGB_SYNC_STATIC 1
+#define RGB_SYNC_BREATHING 2
+#define RGB_SYNC_RAINBOW 3
+#define RGB_SYNC_UNAVAIL 0xFF
+
 static volatile sig_atomic_t running = 1;
+
+static pthread_mutex_t tx_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int active_client_fd = -1;
+static uint8_t cur_rgb_state[4] = { RGB_SYNC_UNAVAIL, 0, 0, 0 }; /* mode, r, g, b */
 
 static void handle_sig(int sig) {
     (void)sig;
     running = 0;
 }
 
+static void send_client_bytes(int fd, const void *buf, size_t len) {
+    pthread_mutex_lock(&tx_mtx);
+    if (fd >= 0 && fd == active_client_fd) {
+        ssize_t unused = send(fd, buf, len, MSG_NOSIGNAL);
+        (void)unused;
+    }
+    pthread_mutex_unlock(&tx_mtx);
+}
+
+static void broadcast_rgb_state(uint8_t mode, uint8_t r, uint8_t g, uint8_t b, int force) {
+    pthread_mutex_lock(&tx_mtx);
+    int changed = force ||
+        cur_rgb_state[0] != mode ||
+        cur_rgb_state[1] != r ||
+        cur_rgb_state[2] != g ||
+        cur_rgb_state[3] != b;
+    cur_rgb_state[0] = mode;
+    cur_rgb_state[1] = r;
+    cur_rgb_state[2] = g;
+    cur_rgb_state[3] = b;
+    if (changed && active_client_fd >= 0) {
+        uint8_t pkt[6] = { PROTO_RGB_SYNC, PROTO_VERSION, mode, r, g, b };
+        ssize_t unused = send(active_client_fd, pkt, sizeof(pkt), MSG_NOSIGNAL);
+        (void)unused;
+    }
+    pthread_mutex_unlock(&tx_mtx);
+}
+
+/* ---------- OpenRGB SDK v3 minimal client ---------- */
+typedef struct {
+    const uint8_t *p;
+    size_t rem;
+} Cursor;
+
+static int cur_u16(Cursor *c, uint16_t *out) {
+    if (c->rem < 2) return 0;
+    *out = (uint16_t)(c->p[0] | ((uint16_t)c->p[1] << 8));
+    c->p += 2; c->rem -= 2;
+    return 1;
+}
+
+static int cur_u32(Cursor *c, uint32_t *out) {
+    if (c->rem < 4) return 0;
+    *out = (uint32_t)c->p[0] | ((uint32_t)c->p[1] << 8) |
+           ((uint32_t)c->p[2] << 16) | ((uint32_t)c->p[3] << 24);
+    c->p += 4; c->rem -= 4;
+    return 1;
+}
+
+static int cur_skip(Cursor *c, size_t n) {
+    if (c->rem < n) return 0;
+    c->p += n; c->rem -= n;
+    return 1;
+}
+
+static int cur_str(Cursor *c, char *dst, size_t dst_sz) {
+    uint16_t len = 0;
+    if (!cur_u16(c, &len) || c->rem < len) return 0;
+    if (dst && dst_sz > 0) {
+        size_t copy_n = len < dst_sz - 1 ? len : dst_sz - 1;
+        memcpy(dst, c->p, copy_n);
+        dst[copy_n] = '\0';
+    }
+    c->p += len; c->rem -= len;
+    return 1;
+}
+
+static int contains_icase(const char *hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return 1;
+    for (const char *h = hay; *h; h++) {
+        size_t i = 0;
+        while (i < nlen && h[i] && tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n == 0) return 0;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+static int orgb_send(int fd, uint32_t dev_idx, uint32_t pkt_id, const void *data, uint32_t data_len) {
+    uint8_t hdr[16];
+    memcpy(hdr, "ORGB", 4);
+    hdr[4] = dev_idx & 0xFF; hdr[5] = (dev_idx >> 8) & 0xFF; hdr[6] = (dev_idx >> 16) & 0xFF; hdr[7] = (dev_idx >> 24) & 0xFF;
+    hdr[8] = pkt_id & 0xFF; hdr[9] = (pkt_id >> 8) & 0xFF; hdr[10] = (pkt_id >> 16) & 0xFF; hdr[11] = (pkt_id >> 24) & 0xFF;
+    hdr[12] = data_len & 0xFF; hdr[13] = (data_len >> 8) & 0xFF; hdr[14] = (data_len >> 16) & 0xFF; hdr[15] = (data_len >> 24) & 0xFF;
+    if (send(fd, hdr, 16, MSG_NOSIGNAL) != 16) return 0;
+    if (data_len > 0 && send(fd, data, data_len, MSG_NOSIGNAL) != (ssize_t)data_len) return 0;
+    return 1;
+}
+
+static int orgb_recv(int fd, uint8_t **out_data, uint32_t *out_len) {
+    uint8_t hdr[16];
+    if (read_exact(fd, hdr, 16) <= 0) return 0;
+    if (memcmp(hdr, "ORGB", 4) != 0) return 0;
+    uint32_t len = (uint32_t)hdr[12] | ((uint32_t)hdr[13] << 8) |
+                   ((uint32_t)hdr[14] << 16) | ((uint32_t)hdr[15] << 24);
+    if (len > 1024 * 1024) return 0;
+    uint8_t *buf = NULL;
+    if (len > 0) {
+        buf = malloc(len);
+        if (!buf) return 0;
+        if (read_exact(fd, buf, len) <= 0) {
+            free(buf);
+            return 0;
+        }
+    }
+    *out_data = buf;
+    *out_len = len;
+    return 1;
+}
+
+static int parse_orgb_controller(const uint8_t *data, size_t len, uint32_t proto,
+                                 uint8_t *out_mode, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    Cursor c = { data, len };
+    uint32_t tmp32 = 0;
+    uint16_t num_modes = 0;
+    uint32_t active_mode = 0;
+
+    if (!cur_u32(&c, &tmp32)) return 0; /* total_size */
+    if (!cur_u32(&c, &tmp32)) return 0; /* device_type */
+    if (!cur_str(&c, NULL, 0)) return 0; /* name */
+    if (proto >= 1 && !cur_str(&c, NULL, 0)) return 0; /* vendor */
+    if (!cur_str(&c, NULL, 0)) return 0; /* description */
+    if (!cur_str(&c, NULL, 0)) return 0; /* version */
+    if (!cur_str(&c, NULL, 0)) return 0; /* serial */
+    if (!cur_str(&c, NULL, 0)) return 0; /* location */
+    if (!cur_u16(&c, &num_modes)) return 0;
+    if (!cur_u32(&c, &active_mode)) return 0;
+
+    char active_name[64] = {0};
+    uint8_t mode_r = 0, mode_g = 0, mode_b = 0;
+    int got_mode_color = 0;
+
+    for (uint16_t m = 0; m < num_modes; m++) {
+        char mname[64] = {0};
+        if (!cur_str(&c, mname, sizeof(mname))) return 0;
+        if (!cur_u32(&c, &tmp32)) return 0; /* value */
+        if (!cur_u32(&c, &tmp32)) return 0; /* flags */
+        if (!cur_u32(&c, &tmp32)) return 0; /* speed_min */
+        if (!cur_u32(&c, &tmp32)) return 0; /* speed_max */
+        if (proto >= 3) {
+            if (!cur_u32(&c, &tmp32)) return 0; /* brightness_min */
+            if (!cur_u32(&c, &tmp32)) return 0; /* brightness_max */
+        }
+        if (!cur_u32(&c, &tmp32)) return 0; /* colors_min */
+        if (!cur_u32(&c, &tmp32)) return 0; /* colors_max */
+        if (!cur_u32(&c, &tmp32)) return 0; /* speed */
+        if (proto >= 3) {
+            if (!cur_u32(&c, &tmp32)) return 0; /* brightness */
+        }
+        if (!cur_u32(&c, &tmp32)) return 0; /* direction */
+        if (!cur_u32(&c, &tmp32)) return 0; /* color_mode */
+        uint16_t ncols = 0;
+        if (!cur_u16(&c, &ncols)) return 0;
+        for (uint16_t k = 0; k < ncols; k++) {
+            uint32_t col = 0;
+            if (!cur_u32(&c, &col)) return 0;
+            if (m == active_mode && !got_mode_color) {
+                uint8_t r = col & 0xFF;
+                uint8_t g = (col >> 8) & 0xFF;
+                uint8_t b = (col >> 16) & 0xFF;
+                if (r || g || b) {
+                    mode_r = r; mode_g = g; mode_b = b;
+                    got_mode_color = 1;
+                }
+            }
+        }
+        if (m == active_mode) {
+            snprintf(active_name, sizeof(active_name), "%s", mname);
+        }
+    }
+
+    /* Skip zones */
+    uint16_t num_zones = 0;
+    if (cur_u16(&c, &num_zones)) {
+        int ok = 1;
+        for (uint16_t z = 0; z < num_zones && ok; z++) {
+            if (!cur_str(&c, NULL, 0)) { ok = 0; break; }
+            if (!cur_skip(&c, 16)) { ok = 0; break; } /* type, min, max, count */
+            uint16_t mat_len = 0;
+            if (!cur_u16(&c, &mat_len) || !cur_skip(&c, mat_len)) { ok = 0; break; }
+            if (proto >= 4) {
+                uint16_t nseg = 0;
+                if (!cur_u16(&c, &nseg)) { ok = 0; break; }
+                for (uint16_t sg = 0; sg < nseg; sg++) {
+                    if (!cur_str(&c, NULL, 0) || !cur_skip(&c, 12)) { ok = 0; break; }
+                }
+            }
+        }
+        uint16_t num_leds = 0;
+        if (ok && cur_u16(&c, &num_leds)) {
+            for (uint16_t l = 0; l < num_leds && ok; l++) {
+                if (!cur_str(&c, NULL, 0) || !cur_skip(&c, 4)) ok = 0;
+            }
+        }
+        uint16_t num_colors = 0;
+        if (ok && !got_mode_color && cur_u16(&c, &num_colors)) {
+            for (uint16_t l = 0; l < num_colors; l++) {
+                uint32_t col = 0;
+                if (!cur_u32(&c, &col)) break;
+                uint8_t r = col & 0xFF;
+                uint8_t g = (col >> 8) & 0xFF;
+                uint8_t b = (col >> 16) & 0xFF;
+                if (r || g || b) {
+                    mode_r = r; mode_g = g; mode_b = b;
+                    got_mode_color = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    uint8_t mode = RGB_SYNC_STATIC;
+    if (contains_icase(active_name, "rainbow") ||
+        contains_icase(active_name, "spectrum") ||
+        contains_icase(active_name, "wave") ||
+        contains_icase(active_name, "cycle")) {
+        mode = RGB_SYNC_RAINBOW;
+    } else if (contains_icase(active_name, "breath") ||
+               contains_icase(active_name, "pulse")) {
+        mode = RGB_SYNC_BREATHING;
+    } else if (contains_icase(active_name, "off")) {
+        mode = RGB_SYNC_OFF;
+    } else if (!got_mode_color) {
+        mode = RGB_SYNC_OFF;
+    }
+
+    *out_mode = mode;
+    *out_r = mode_r;
+    *out_g = mode_g;
+    *out_b = mode_b;
+    return 1;
+}
+
+static void *openrgb_sync_thread(void *arg) {
+    (void)arg;
+    while (running) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            sleep(3);
+            continue;
+        }
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(OPENRGB_PORT);
+
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+            close(fd);
+            broadcast_rgb_state(RGB_SYNC_UNAVAIL, 0, 0, 0, 0);
+            sleep(3);
+            continue;
+        }
+
+        uint32_t req_ver = OPENRGB_PROTO_VER;
+        uint32_t proto = 3;
+        if (orgb_send(fd, 0, ORGB_PKT_REQ_PROTO_VER, &req_ver, 4)) {
+            uint8_t *resp = NULL; uint32_t rlen = 0;
+            if (orgb_recv(fd, &resp, &rlen) && rlen >= 4) {
+                uint32_t srv_ver = (uint32_t)resp[0] | ((uint32_t)resp[1] << 8) |
+                                   ((uint32_t)resp[2] << 16) | ((uint32_t)resp[3] << 24);
+                proto = srv_ver < OPENRGB_PROTO_VER ? srv_ver : OPENRGB_PROTO_VER;
+            }
+            free(resp);
+        }
+        const char cname[] = "TabPad";
+        orgb_send(fd, 0, ORGB_PKT_SET_CLIENT_NAME, cname, sizeof(cname));
+        printf("[tabpad] OpenRGB SDK connected (proto v%u)\n", proto);
+        fflush(stdout);
+
+        while (running) {
+            if (!orgb_send(fd, 0, ORGB_PKT_REQ_COUNT, NULL, 0)) break;
+            uint8_t *cnt_buf = NULL; uint32_t cnt_len = 0;
+            if (!orgb_recv(fd, &cnt_buf, &cnt_len) || cnt_len < 4) {
+                free(cnt_buf);
+                break;
+            }
+            uint32_t count = (uint32_t)cnt_buf[0] | ((uint32_t)cnt_buf[1] << 8) |
+                             ((uint32_t)cnt_buf[2] << 16) | ((uint32_t)cnt_buf[3] << 24);
+            free(cnt_buf);
+
+            uint8_t best_mode = RGB_SYNC_OFF;
+            uint8_t best_r = 0, best_g = 0, best_b = 0;
+            int found = 0;
+            for (uint32_t i = 0; i < count && i < 16; i++) {
+                if (!orgb_send(fd, i, ORGB_PKT_REQ_DATA, &proto, 4)) {
+                    found = -1;
+                    break;
+                }
+                uint8_t *dbuf = NULL; uint32_t dlen = 0;
+                if (!orgb_recv(fd, &dbuf, &dlen)) {
+                    free(dbuf);
+                    found = -1;
+                    break;
+                }
+                uint8_t m = 0, r = 0, g = 0, b = 0;
+                if (dbuf && parse_orgb_controller(dbuf, dlen, proto, &m, &r, &g, &b)) {
+                    if (!found || (best_mode == RGB_SYNC_OFF && m != RGB_SYNC_OFF)) {
+                        best_mode = m; best_r = r; best_g = g; best_b = b;
+                        found = 1;
+                    }
+                }
+                free(dbuf);
+            }
+            if (found < 0) break;
+            if (found > 0) {
+                broadcast_rgb_state(best_mode, best_r, best_g, best_b, 0);
+            }
+            usleep(1200000); /* poll every 1.2s */
+        }
+
+        close(fd);
+        broadcast_rgb_state(RGB_SYNC_UNAVAIL, 0, 0, 0, 0);
+        sleep(2);
+    }
+    return NULL;
+}
+
+/* ---------- uinput helpers ---------- */
 typedef struct {
     struct input_event evs[MAX_BATCH_EVENTS];
     int n;
@@ -307,21 +667,6 @@ static void apply_frame(int ufd, TouchState *st, const WirePointer *ptrs, uint8_
     st->prev_active = count;
 }
 
-static int read_exact(int fd, void *buf, size_t len) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < len) {
-        ssize_t n = recv(fd, p + got, len - got, 0);
-        if (n == 0) return 0;
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        got += (size_t)n;
-    }
-    return 1;
-}
-
 static void *adb_watch_thread(void *arg) {
     int port = *(int *)arg;
     char cmd[256];
@@ -357,9 +702,11 @@ int main(int argc, char **argv) {
     printf("[tabpad] created uinput devices: Touchpad (%dx%d @ %d u/mm) + Media Keys\n",
            MAX_X + 1, MAX_Y + 1, RES_UNITS_PER_MM);
 
-    pthread_t adb_thr;
+    pthread_t adb_thr, orgb_thr;
     pthread_create(&adb_thr, NULL, adb_watch_thread, &port);
     pthread_detach(adb_thr);
+    pthread_create(&orgb_thr, NULL, openrgb_sync_thread, NULL);
+    pthread_detach(orgb_thr);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
@@ -395,7 +742,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("[tabpad] listening on 127.0.0.1:%d (low-latency batched uinput + media)\n", port);
+    printf("[tabpad] listening on 127.0.0.1:%d (batched uinput + media + OpenRGB sync)\n", port);
     fflush(stdout);
 
     TouchState st;
@@ -418,11 +765,17 @@ int main(int argc, char **argv) {
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
         setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
         setsockopt(cfd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+
+        pthread_mutex_lock(&tx_mtx);
+        active_client_fd = cfd;
+        pthread_mutex_unlock(&tx_mtx);
+
         printf("[tabpad] tablet connected\n");
         fflush(stdout);
 
         uint8_t hdr[4];
         WirePointer ptrs[MAX_SLOTS];
+        int sent_initial_rgb = 0;
         while (running) {
             int r = read_exact(cfd, hdr, sizeof(hdr));
             if (r <= 0) break;
@@ -434,8 +787,11 @@ int main(int argc, char **argv) {
             uint8_t flags = hdr[3];
             if (count == PROTO_PING_COUNT) {
                 uint8_t pong = PROTO_MAGIC;
-                ssize_t unused = send(cfd, &pong, 1, MSG_NOSIGNAL);
-                (void)unused;
+                send_client_bytes(cfd, &pong, 1);
+                if (!sent_initial_rgb) {
+                    sent_initial_rgb = 1;
+                    broadcast_rgb_state(cur_rgb_state[0], cur_rgb_state[1], cur_rgb_state[2], cur_rgb_state[3], 1);
+                }
                 setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
                 continue;
             }
@@ -458,6 +814,10 @@ int main(int argc, char **argv) {
             setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof(yes));
         }
 disconnect:
+        pthread_mutex_lock(&tx_mtx);
+        if (active_client_fd == cfd) active_client_fd = -1;
+        pthread_mutex_unlock(&tx_mtx);
+
         reset_touch_state(ufd, &st);
         close(cfd);
         printf("[tabpad] tablet disconnected\n");

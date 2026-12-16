@@ -7,14 +7,10 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 
-/**
- * Low-latency USB TCP transport with zero per-frame allocations on the hot path
- * plus bidirectional ping/pong heartbeat so disconnects & reconnects are detected
- * automatically within ~1s without touching the screen.
- */
 class FrameTransport(
     private val port: Int = 6969,
-    private val onConnectionChanged: (Boolean) -> Unit
+    private val onConnectionChanged: (Boolean) -> Unit,
+    private val onOpenRgbSync: (mode: Int, r: Int, g: Int, b: Int) -> Unit
 ) {
     companion object {
         const val MAX_PACKET_SIZE = 4 + 10 * 8 // 84 bytes
@@ -22,8 +18,15 @@ class FrameTransport(
         private const val PING_INTERVAL_MS = 800L
         private const val PONG_TIMEOUT_MS = 2200
         private const val MAGIC: Byte = 0x54
+        private const val RGB_SYNC_MAGIC: Int = 0x55
         private const val VERSION: Byte = 1
         private const val PING_COUNT: Byte = 0xFF.toByte()
+
+        const val ORGB_OFF = 0
+        const val ORGB_STATIC = 1
+        const val ORGB_BREATHING = 2
+        const val ORGB_RAINBOW = 3
+        const val ORGB_UNAVAIL = 0xFF
     }
 
     private val lock = Object()
@@ -121,6 +124,16 @@ class FrameTransport(
         }
     }
 
+    private fun readExact(inp: InputStream, buf: ByteArray, len: Int): Boolean {
+        var got = 0
+        while (got < len) {
+            val n = inp.read(buf, got, len - got)
+            if (n < 0) return false
+            got += n
+        }
+        return true
+    }
+
     private fun runLoop() {
         while (running) {
             var socket: Socket? = null
@@ -131,7 +144,7 @@ class FrameTransport(
                 socket.keepAlive = true
                 socket.soTimeout = PONG_TIMEOUT_MS
                 try {
-                    socket.trafficClass = 0x10 // IPTOS_LOWDELAY
+                    socket.trafficClass = 0x10
                     socket.sendBufferSize = 8192
                 } catch (_: Exception) {
                 }
@@ -141,7 +154,6 @@ class FrameTransport(
                 val out: OutputStream = socket.getOutputStream()
                 val inp: InputStream = socket.getInputStream()
 
-                // Verify live handshake with tabpad-server (adb reverse accepts even if PC server is down)
                 out.write(pingPacket)
                 out.flush()
                 val firstPong = inp.read()
@@ -152,13 +164,21 @@ class FrameTransport(
                 clearBuffers()
                 onConnectionChanged(true)
 
-                // Dedicated RX watchdog detects server shutdown / USB unplug immediately even while idle
                 val sockRef = socket
                 rxThread = Thread({
+                    val rgbPayload = ByteArray(5)
                     try {
                         while (running && !sockRef.isClosed && !forceReconnect) {
                             val b = inp.read()
                             if (b < 0) break
+                            if (b == RGB_SYNC_MAGIC) {
+                                if (!readExact(inp, rgbPayload, 5)) break
+                                val mode = rgbPayload[1].toInt() and 0xFF
+                                val r = rgbPayload[2].toInt() and 0xFF
+                                val g = rgbPayload[3].toInt() and 0xFF
+                                val bl = rgbPayload[4].toInt() and 0xFF
+                                onOpenRgbSync(mode, r, g, bl)
+                            }
                         }
                     } catch (_: Exception) {
                     } finally {
