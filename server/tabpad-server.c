@@ -21,6 +21,8 @@
 #include <unistd.h>
 #include <time.h>
 
+static int stats_enabled = 0;
+
 static uint64_t now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -102,7 +104,6 @@ static void stats_record_frame(FrameStats *fs, const char *src, uint8_t fingers)
 #define RGB_SYNC_UNAVAIL 0xFF
 
 static volatile sig_atomic_t running = 1;
-static int stats_enabled = 0;
 
 static int global_ufd = -1;
 static int global_mfd = -1;
