@@ -6,12 +6,26 @@
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.6"
+        android:pathData="M31,32 L77,32 A9,9 0 0,1 86,41 L86,67 A9,9 0 0,1 77,76 L31,76 A9,9 0 0,1 22,67 L22,41 A9,9 0 0,1 31,32 Z" />
+    <!-- Two parallel gesture arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
         android:strokeWidth="3.2"
-        android:pathData="M26,30 L82,30 A8,8 0 0,1 90,38 L90,70 A8,8 0 0,1 82,78 L26,78 A8,8 0 0,1 18,70 L18,38 A8,8 0 0,1 26,30 Z" />
+        android:strokeLineCap="round"
+        android:pathData="M43,56 Q52,44 68,45" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M49,64 Q58,52 72,53" />
+    <!-- Two glowing finger dots -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M48,56 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+        android:pathData="M42,57 m-3.8,0 a3.8,3.8 0 1,0 7.6,0 a3.8,3.8 0 1,0 -7.6,0" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M66,50 m-4.2,0 a4.2,4.2 0 1,0 8.4,0 a4.2,4.2 0 1,0 -8.4,0" />
+        android:pathData="M48,65 m-3.8,0 a3.8,3.8 0 1,0 7.6,0 a3.8,3.8 0 1,0 -7.6,0" />
 </vector>
