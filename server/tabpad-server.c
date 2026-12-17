@@ -465,6 +465,27 @@ static void setup_abs(int fd, uint16_t code, int32_t min_v, int32_t max_v, int32
     }
 }
 
+static int wait_for_uinput(void) {
+    int warned = 0;
+    while (running) {
+        int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+        if (fd >= 0) {
+            close(fd);
+            return 0;
+        }
+        if (!warned) {
+            fprintf(stderr,
+                    "[tabpad] waiting for /dev/uinput access (%s); "
+                    "will retry automatically...\n",
+                    strerror(errno));
+            fflush(stderr);
+            warned = 1;
+        }
+        sleep(2);
+    }
+    return -1;
+}
+
 static int create_touchpad(void) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) { perror("open /dev/uinput (touchpad)"); return -1; }
@@ -1073,11 +1094,17 @@ int main(int argc, char **argv) {
         if (port <= 0 || port > 65535) port = DEFAULT_PORT;
     }
 
-    signal(SIGINT, handle_sig);
-    signal(SIGTERM, handle_sig);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART so accept()/sleep() wake on SIGTERM */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     stats_enabled = (getenv("TABPAD_STATS") != NULL);
 
+    if (wait_for_uinput() < 0) return 0;
     global_ufd = create_touchpad();
     if (global_ufd < 0) return 1;
     global_mfd = create_media_keys();

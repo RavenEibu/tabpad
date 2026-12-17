@@ -44,16 +44,16 @@ Convierte una tablet Android en un **trackpad multitouch nativo de Linux** (plug
 
 ## Instalación rápida (Linux + tablet Android)
 
-1. Instalá dependencias de compilación en Linux: `gcc`, `make`, `libsystemd` (headers `sd-bus.h`), `adb` (opcional para USB).
-2. Ejecutá:
+1. Ejecutá el instalador automático (instala dependencias faltantes, configura `/dev/uinput`, el servicio `systemd --user` y el firewall si tenés `ufw` o `firewalld`):
    ```bash
    ./install.sh
    ```
-3. Si usás firewall (`ufw`) para Wi-Fi UDP en tu red local:
+   *(Podés pasar `./install.sh -y` para aceptar todo automáticamente).*
+2. Si preferís abrir el firewall manualmente en `ufw` para Wi-Fi UDP:
    ```bash
-   sudo ufw allow from 192.168.1.0/24 to any port 6970 proto udp comment 'TabPad Wi-Fi UDP'
+   sudo ufw allow from 192.168.0.0/16 to any port 6970 proto udp comment 'TabPad Wi-Fi UDP'
    ```
-4. (Opcional, para sync con OpenRGB) Iniciá OpenRGB con `--server` (`127.0.0.1:6742`).
+3. (Opcional, para sync con OpenRGB) Iniciá OpenRGB con `--server` (`127.0.0.1:6742`).
 
 ## Compilar el APK Android
 
