@@ -1,10 +1,6 @@
 <p align="center">
   <a href="https://raveneibu.github.io/#project-tabpad">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/banner-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset=".github/banner-light.png">
-      <img src=".github/banner-dark.png" width="100%" alt="TabPad: turn an Android tablet into a native Linux multitouch trackpad">
-    </picture>
+    <img src=".github/banner.png" width="100%" alt="TabPad: an Android tablet as a Linux touchpad">
   </a>
 </p>
 
